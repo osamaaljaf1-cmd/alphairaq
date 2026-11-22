@@ -183,3 +183,51 @@ async def bulk_set_rep_targets(
         f"Bulk rep targets for {data.year}-{data.month}: {inserted} inserted, {updated} updated, {removed} removed"
     )
     return BulkSetTargetsResponse(inserted=inserted, updated=updated, removed=removed)
+
+
+# ---------------------------------------------------------------- names remembered from Excel imports
+from models.target_import_aliases import Target_import_aliases  # noqa: E402
+
+
+class AliasItem(BaseModel):
+    kind: str  # product | rep
+    alias: str  # the name as written in the file, normalized by the app
+    target_id: Optional[int] = None  # None = forget this name
+
+
+class SetAliasesRequest(BaseModel):
+    items: List[AliasItem]
+
+
+@router.get("/aliases")
+async def get_import_aliases(db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
+    """The names linked by hand in earlier target imports: {product: {name: id}, rep: {name: id}}."""
+    await require_permission(db, current_user, "target", "view")
+    out: Dict[str, Dict[str, int]] = {"product": {}, "rep": {}}
+    for kind, alias, target_id in (await db.execute(select(Target_import_aliases.kind, Target_import_aliases.alias, Target_import_aliases.target_id))).all():
+        out.setdefault(kind, {})[alias] = target_id
+    return out
+
+
+@router.put("/aliases")
+async def set_import_aliases(data: SetAliasesRequest, db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
+    """Remember (or forget) how a name in a target file maps to a product / representative."""
+    await require_permission(db, current_user, "target", "import")
+    saved = removed = 0
+    for item in data.items:
+        alias = " ".join((item.alias or "").split()).lower()
+        if item.kind not in ("product", "rep") or not alias:
+            continue
+        row = (await db.execute(select(Target_import_aliases).where(Target_import_aliases.kind == item.kind, Target_import_aliases.alias == alias))).scalar_one_or_none()
+        if item.target_id is None:
+            if row:
+                await db.delete(row)
+                removed += 1
+        elif row:
+            row.target_id = item.target_id
+            saved += 1
+        else:
+            db.add(Target_import_aliases(kind=item.kind, alias=alias, target_id=item.target_id))
+            saved += 1
+    await db.commit()
+    return {"saved": saved, "removed": removed}
