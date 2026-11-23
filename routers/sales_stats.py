@@ -1,7 +1,8 @@
 """Sales today and this month, per representative (the dashboard's sales cards).
 
-A sale = an order from manager approval onwards (the same statuses the dashboard and the target page
-count), by the day it was created, on Iraq days (not UTC). Shown to the admin, accounting and managers;
+A sale = an order once it is printed (printed / delivering / delivered), on the day it was printed
+(the same rule as the dashboard and the target page), on Iraq days (not UTC): created 30/10 and
+printed 1/11 is a November sale. Shown to the admin, accounting and managers;
 a manager only sees their own reps. Every representative in scope is listed, also those who sold
 nothing yet.
 """
@@ -10,7 +11,7 @@ from datetime import date, datetime, time, timedelta, timezone
 from typing import Dict, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.database import get_db
@@ -26,7 +27,7 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/v1/sales-stats", tags=["sales_stats"])
 
 _ALLOWED_ROLES = {"admin", "accounting", "manager"}
-_COUNTED_STATUSES = ["manager_approved", "accounting_approved", "printed", "delivering", "delivered"]
+_COUNTED_STATUSES = ["printed", "delivering", "delivered"]
 _LOCAL_TZ = timezone(timedelta(hours=3))
 
 
@@ -49,9 +50,10 @@ async def sales_summary(
     month_start = date(today.year, today.month, 1)
     month_start_utc = datetime.combine(month_start, time.min, tzinfo=_LOCAL_TZ).astimezone(timezone.utc)
 
-    query = select(Orders.representative_id, Orders.total_amount, Orders.created_at).where(
+    sale_day = func.coalesce(Orders.printed_at, Orders.created_at)  # printed orders all carry printed_at
+    query = select(Orders.representative_id, Orders.total_amount, sale_day).where(
         Orders.status.in_(_COUNTED_STATUSES),
-        Orders.created_at >= month_start_utc,
+        sale_day >= month_start_utc,
     )
     if not scope.unrestricted:
         query = query.where(Orders.representative_id.in_(scope.rep_ids))
@@ -75,6 +77,8 @@ async def sales_summary(
     for rep_id, amount, created in orders:
         if created is None:
             continue
+        if isinstance(created, str):  # SQLite hands coalesce() back as text
+            created = datetime.fromisoformat(created)
         e = entry(rep_id if rep_id else -1, None if rep_id else "طلبات بدون مندوب محدد")
         value = float(amount or 0)
         e["month"] += value
