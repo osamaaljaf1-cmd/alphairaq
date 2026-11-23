@@ -113,11 +113,22 @@ async def build_brief(db: AsyncSession, representative_id: int, now: datetime) -
             target_amount = row.target_amount
         elif row.target_qty:
             product_targets[row.product_id] = row.target_qty
+    names: dict[int, str] = {}
+    if product_targets:
+        # as on the Target page: the month's amount is the item quantities x selling price; the
+        # overall amount typed by hand counts only when no item has a quantity
+        derived = 0.0
+        for pid, name, price in (await db.execute(
+            select(Products.id, Products.name, Products.price).where(Products.id.in_(list(product_targets)))
+        )).all():
+            names[pid] = name
+            derived += product_targets[pid] * (price or 0)
+        if derived > 0:
+            target_amount = derived
     target_pct = round(net_sales / target_amount * 100, 1) if target_amount else None
 
     lagging = []
     if product_targets:
-        names = dict((await db.execute(select(Products.id, Products.name).where(Products.id.in_(list(product_targets))))).all())
         for pid, tq in product_targets.items():
             achieved = sold.get(pid, 0)
             pct = round(achieved / tq * 100, 1)
