@@ -1,4 +1,5 @@
 import logging
+from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional
 
 from fastapi import APIRouter, Depends, Query
@@ -231,3 +232,134 @@ async def set_import_aliases(data: SetAliasesRequest, db: AsyncSession = Depends
             saved += 1
     await db.commit()
     return {"saved": saved, "removed": removed}
+
+
+# ---------- Achievement: what was sold in a month / quarter, counted on the server ----------
+# The Target page used to download the latest 500 orders / 2000 order lines and add them up in the
+# browser, which silently undercounts once the history grows past those caps. This adds up every
+# order of the period in the database instead, with the same rules the page used:
+#   * an order belongs to the period of the day it was created (Baghdad time);
+#   * it counts as a sale from manager approval on (pending / rejected / canceled do not);
+#   * approved returns of the period are taken off, valued at the item's current price.
+COUNTED_ORDER_STATUSES = ("manager_approved", "accounting_approved", "printed", "delivering", "delivered")
+_BAGHDAD = timezone(timedelta(hours=3))
+
+
+class ProductAchievement(BaseModel):
+    sold_qty: float = 0
+    sold_amount: float = 0
+    returned_qty: float = 0
+
+
+class AchievementBucket(BaseModel):
+    count: int = 0
+    total: float = 0
+
+
+class AchievementResponse(BaseModel):
+    year: int
+    months: List[int]
+    orders_count: int  # every order of the period, whatever its status
+    counted_orders_count: int
+    gross_total: float  # sum of the counted orders' totals
+    returns_count: int
+    returns_total: float
+    active_pharmacy_ids: List[int]  # pharmacies with any order in the period
+    products: Dict[int, ProductAchievement]
+    buckets: List[AchievementBucket]  # a month: 4 weeks (1-7, 8-14, 15-21, 22-end); a quarter: its months
+
+
+@router.get("/achievement", response_model=AchievementResponse)
+async def get_achievement(
+    year: int = Query(..., ge=2000, le=2100),
+    months: str = Query(..., description="One month (11) or a quarter's months (10,11,12)"),
+    representative_id: Optional[int] = Query(None),
+    db: AsyncSession = Depends(get_db),
+    current_user: UserResponse = Depends(get_current_user),
+):
+    from fastapi import HTTPException
+    from sqlalchemy import func
+    from models.orders import Orders
+    from models.order_items import Order_items
+    from models.products import Products
+    from models.returns import Returns
+    from services.access import require_view_any, visible_records
+    from services.permission_check import resolve_user_role
+
+    try:
+        month_list = sorted({int(m) for m in months.split(",") if m.strip()})
+    except ValueError:
+        raise HTTPException(status_code=400, detail="months must be numbers")
+    if not month_list or any(m < 1 or m > 12 for m in month_list) or month_list[-1] - month_list[0] != len(month_list) - 1:
+        raise HTTPException(status_code=400, detail="months must be consecutive numbers 1-12")
+
+    await require_view_any(db, current_user, ("target",))
+    role = await resolve_user_role(db, current_user)
+
+    start = datetime(year, month_list[0], 1, tzinfo=_BAGHDAD)
+    end_y, end_m = (year + 1, 1) if month_list[-1] == 12 else (year, month_list[-1] + 1)
+    end = datetime(end_y, end_m, 1, tzinfo=_BAGHDAD).astimezone(timezone.utc)
+    start = start.astimezone(timezone.utc)
+
+    def scoped(model, user_ids, where):
+        conds = [model.created_at >= start, model.created_at < end]
+        if role == "rep":  # a rep: only what they entered themselves, as the page always showed
+            conds.append(model.user_id == str(current_user.id))
+        else:
+            if where is not None:
+                conds.append(where)
+            elif user_ids is not None:
+                conds.append(model.user_id.in_(user_ids or {""}))
+            if representative_id is not None:
+                conds.append(model.representative_id == representative_id)
+        return conds
+
+    o_ids, o_where = await visible_records(db, current_user, Orders)
+    order_rows = (await db.execute(
+        select(Orders.id, Orders.status, Orders.total_amount, Orders.pharmacy_id, Orders.created_at)
+        .where(*scoped(Orders, o_ids, o_where))
+    )).all()
+
+    buckets = [AchievementBucket() for _ in (range(4) if len(month_list) == 1 else month_list)]
+    counted_ids: List[int] = []
+    gross = 0.0
+    active: set = set()
+    for oid, status, total, pharmacy_id, created_at in order_rows:
+        if pharmacy_id is not None:
+            active.add(pharmacy_id)
+        if status not in COUNTED_ORDER_STATUSES:
+            continue
+        counted_ids.append(oid)
+        gross += total or 0
+        local = (created_at if created_at.tzinfo else created_at.replace(tzinfo=timezone.utc)).astimezone(_BAGHDAD)
+        idx = min((local.day - 1) // 7, 3) if len(month_list) == 1 else month_list.index(local.month)
+        buckets[idx].count += 1
+        buckets[idx].total += total or 0
+
+    products: Dict[int, ProductAchievement] = {}
+    if counted_ids:
+        for pid, qty, amount in (await db.execute(
+            select(Order_items.product_id, func.sum(Order_items.quantity), func.sum(Order_items.quantity * Order_items.unit_price))
+            .where(Order_items.order_id.in_(counted_ids))
+            .group_by(Order_items.product_id)
+        )).all():
+            products[pid] = ProductAchievement(sold_qty=qty or 0, sold_amount=amount or 0)
+
+    r_ids, r_where = await visible_records(db, current_user, Returns)
+    return_rows = (await db.execute(
+        select(Returns.product_id, Returns.quantity, Products.price)
+        .outerjoin(Products, Products.id == Returns.product_id)
+        .where(Returns.status == "approved", *scoped(Returns, r_ids, r_where))
+    )).all()
+    returns_total = 0.0
+    for pid, qty, price in return_rows:
+        returns_total += (price or 0) * (qty or 0)
+        if pid is not None:
+            products.setdefault(pid, ProductAchievement()).returned_qty += qty or 0
+
+    return AchievementResponse(
+        year=year, months=month_list,
+        orders_count=len(order_rows), counted_orders_count=len(counted_ids), gross_total=gross,
+        returns_count=len(return_rows), returns_total=returns_total,
+        active_pharmacy_ids=sorted(active), products=products, buckets=buckets,
+    )
