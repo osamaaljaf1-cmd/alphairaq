@@ -69,7 +69,7 @@ async def _team_ids(db: AsyncSession, user: UserResponse) -> Optional[List[int]]
 
 async def _require_coach(db: AsyncSession, user: UserResponse, representative_id: Optional[int] = None) -> Optional[str]:
     role = await require_view_any(db, user, ("coaching",))
-    if role == "rep":
+    if role not in ("manager", "admin", None):  # other roles only read the reports
         raise HTTPException(status_code=403, detail="الزيارة المزدوجة يبدؤها المدير")
     if representative_id is not None:
         team = await _team_ids(db, user)
@@ -372,6 +372,8 @@ async def manager_join(data: JoinRequest, db: AsyncSession = Depends(get_db), cu
         db.add(v)
     elif v.session_id != s.id or v.pharmacy_id != qr.pharmacy_id:
         raise HTTPException(status_code=400, detail="رمز الزيارة لا يطابق هذه الجولة")
+    elif s.status not in ("active", "ended"):  # a replayed scan must not touch a sent report
+        raise HTTPException(status_code=409, detail="أُرسل التقرير، لا يمكن تعديل الزيارة")
     if v.scanned_at is None:
         v.scanned_at = scanned_at
     if data.lat is not None and data.lng is not None:
@@ -411,9 +413,8 @@ async def rate_visit(visit_uuid: str, data: RatingRequest, db: AsyncSession = De
     if data.manager_role not in MANAGER_ROLES:
         raise HTTPException(status_code=422, detail="دور المدير غير معروف")
     criteria = set(_keys(await _load_options(db), "criterion"))
-    for key, value in data.scores.items():
-        if key not in criteria or not 1 <= value <= 5:
-            raise HTTPException(status_code=422, detail="الدرجات من 1 إلى 5 للمحاور المعروفة فقط")
+    if set(data.scores) != criteria or any(not 1 <= v <= 5 for v in data.scores.values()):
+        raise HTTPException(status_code=422, detail="قيّم كل المحاور من 1 إلى 5")
     v.manager_role = data.manager_role
     v.scores_json = dumps(data.scores)
     v.note = (data.note or "").strip() or None
@@ -528,10 +529,13 @@ async def list_sessions(
     if status:
         q = q.where(Coaching_sessions.status == status)
     rows = (await db.execute(q.order_by(Coaching_sessions.id.desc()).limit(500))).scalars().all()
+    names: Dict[str, str] = {}
+    for uid in {r.rep_user_id for r in rows} | {r.manager_user_id for r in rows}:
+        names[uid] = await _display_name(db, uid)  # once per person, not twice per row
     return [{
         "id": s.id, "session_date": s.session_date, "status": s.status,
-        "representative_id": s.representative_id, "rep_name": await _display_name(db, s.rep_user_id),
-        "manager_name": await _display_name(db, s.manager_user_id),
+        "representative_id": s.representative_id, "rep_name": names.get(s.rep_user_id, ""),
+        "manager_name": names.get(s.manager_user_id, ""),
         "overall_pct": s.overall_pct, "signoff_overdue": _signoff_overdue(s),
     } for s in rows]
 
