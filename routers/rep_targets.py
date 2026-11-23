@@ -237,11 +237,12 @@ async def set_import_aliases(data: SetAliasesRequest, db: AsyncSession = Depends
 # ---------- Achievement: what was sold in a month / quarter, counted on the server ----------
 # The Target page used to download the latest 500 orders / 2000 order lines and add them up in the
 # browser, which silently undercounts once the history grows past those caps. This adds up every
-# order of the period in the database instead, with the same rules the page used:
-#   * an order belongs to the period of the day it was created (Baghdad time);
-#   * it counts as a sale from manager approval on (pending / rejected / canceled do not);
+# order of the period in the database instead:
+#   * a sale is an order once it is printed (printed / delivering / delivered), and it belongs to the
+#     day it was printed (Baghdad time): created 30/10, printed 1/11 = a November sale;
+#   * the order count and the active pharmacies still go by the day the order was created;
 #   * approved returns of the period are taken off, valued at the item's current price.
-COUNTED_ORDER_STATUSES = ("manager_approved", "accounting_approved", "printed", "delivering", "delivered")
+COUNTED_ORDER_STATUSES = ("printed", "delivering", "delivered")
 _BAGHDAD = timezone(timedelta(hours=3))
 
 
@@ -301,8 +302,9 @@ async def get_achievement(
     end = datetime(end_y, end_m, 1, tzinfo=_BAGHDAD).astimezone(timezone.utc)
     start = start.astimezone(timezone.utc)
 
-    def scoped(model, user_ids, where):
-        conds = [model.created_at >= start, model.created_at < end]
+    def scoped(model, user_ids, where, day=None):
+        day = model.created_at if day is None else day
+        conds = [day >= start, day < end]
         if role == "rep":  # a rep: only what they entered themselves, as the page always showed
             conds.append(model.user_id == str(current_user.id))
         else:
@@ -316,22 +318,25 @@ async def get_achievement(
 
     o_ids, o_where = await visible_records(db, current_user, Orders)
     order_rows = (await db.execute(
-        select(Orders.id, Orders.status, Orders.total_amount, Orders.pharmacy_id, Orders.created_at)
-        .where(*scoped(Orders, o_ids, o_where))
+        select(Orders.id, Orders.pharmacy_id).where(*scoped(Orders, o_ids, o_where))
+    )).all()
+    active = {pharmacy_id for _, pharmacy_id in order_rows if pharmacy_id is not None}
+
+    printed_day = func.coalesce(Orders.printed_at, Orders.created_at)  # every printed order has printed_at; just in case
+    sale_rows = (await db.execute(
+        select(Orders.id, Orders.total_amount, printed_day)
+        .where(Orders.status.in_(COUNTED_ORDER_STATUSES), *scoped(Orders, o_ids, o_where, printed_day))
     )).all()
 
     buckets = [AchievementBucket() for _ in (range(4) if len(month_list) == 1 else month_list)]
     counted_ids: List[int] = []
     gross = 0.0
-    active: set = set()
-    for oid, status, total, pharmacy_id, created_at in order_rows:
-        if pharmacy_id is not None:
-            active.add(pharmacy_id)
-        if status not in COUNTED_ORDER_STATUSES:
-            continue
+    for oid, total, day in sale_rows:
         counted_ids.append(oid)
         gross += total or 0
-        local = (created_at if created_at.tzinfo else created_at.replace(tzinfo=timezone.utc)).astimezone(_BAGHDAD)
+        if isinstance(day, str):  # SQLite hands coalesce() back as text
+            day = datetime.fromisoformat(day)
+        local = (day if day.tzinfo else day.replace(tzinfo=timezone.utc)).astimezone(_BAGHDAD)
         idx = min((local.day - 1) // 7, 3) if len(month_list) == 1 else month_list.index(local.month)
         buckets[idx].count += 1
         buckets[idx].total += total or 0
