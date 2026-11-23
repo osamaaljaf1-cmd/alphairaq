@@ -17,12 +17,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from core.database import get_db
 from dependencies.auth import get_current_user
 from models.app_users import App_users
-from models.coaching import DEFAULT_OPTIONS, Coaching_options, Coaching_sessions, Coaching_visits
+from models.coaching import DEFAULT_OPTIONS, MANAGER_ROLES, Coaching_options, Coaching_sessions, Coaching_visits
 from models.representatives import Representatives
 from schemas.auth import UserResponse
 from services.access import require_admin, require_view_any
 from services.area_scope import get_customer_scope
 from services.coaching_brief import BAGHDAD, build_brief, dumps, rep_pharmacies
+from services.coaching_qr import haversine_m, parse_and_verify, verification_flag
 from services.permission_check import resolve_user_role
 
 logger = logging.getLogger(__name__)
@@ -233,3 +234,188 @@ async def start_session(data: StartSessionRequest, db: AsyncSession = Depends(ge
     await db.refresh(s)
     logger.info("Coaching session %s started by %s for rep %s", s.id, current_user.id, rep.id)
     return await _session_out(db, s)
+
+
+# ---------------------------------------------------------------- joint visits
+
+def _visit_out(v: Coaching_visits) -> dict:
+    return {
+        "visit_uuid": v.visit_uuid,
+        "session_id": v.session_id,
+        "pharmacy_id": v.pharmacy_id,
+        "pharmacy_name": v.pharmacy_name,
+        "checkin_at": v.checkin_at,
+        "scanned_at": v.scanned_at,
+        "joined": v.scanned_at is not None,
+        "verification": v.verification,
+        "distance_m": round(v.distance_m, 1) if v.distance_m is not None else None,
+        "manager_role": v.manager_role,
+        "scores": _loads(v.scores_json, {}),
+        "note": v.note,
+        "rated_at": v.rated_at,
+        "rep_activity_log_id": v.rep_activity_log_id,
+    }
+
+
+def _verify_position(v: Coaching_visits) -> None:
+    """Re-judge the joint check-in once both sides' positions are known (either may arrive first)."""
+    rep, mgr = (v.rep_lat, v.rep_lng), (v.mgr_lat, v.mgr_lng)
+    v.distance_m = None if None in rep or None in mgr else haversine_m(rep[0], rep[1], mgr[0], mgr[1])
+    v.verification = verification_flag(rep, mgr) if v.scanned_at is not None else None
+
+
+def _utc(value: Optional[datetime]) -> Optional[datetime]:
+    if value is None:
+        return None
+    return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+
+
+async def _session(db: AsyncSession, session_id: int) -> Coaching_sessions:
+    s = (await db.execute(select(Coaching_sessions).where(Coaching_sessions.id == session_id))).scalars().first()
+    if not s:
+        raise HTTPException(status_code=404, detail="الجولة غير موجودة")
+    return s
+
+
+async def _visit(db: AsyncSession, visit_uuid: str) -> Optional[Coaching_visits]:
+    return (await db.execute(select(Coaching_visits).where(Coaching_visits.visit_uuid == visit_uuid))).scalars().first()
+
+
+@router.get("/mine/active")
+async def my_active_session(db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
+    """The rep's coaching day running today, with the secret their phone signs the QR codes with."""
+    s = (await db.execute(select(Coaching_sessions).where(
+        Coaching_sessions.rep_user_id == current_user.id, Coaching_sessions.status == "active",
+        Coaching_sessions.session_date == _today(),
+    ).order_by(Coaching_sessions.id.desc()))).scalars().first()
+    if not s:
+        return None
+    pharmacies = await rep_pharmacies(db, s.representative_id)
+    return {
+        "session_id": s.id,
+        "manager_name": await _display_name(db, s.manager_user_id),
+        "session_secret": s.session_secret,
+        "plan": _loads(s.plan_json, []),
+        "pharmacies": [{"id": pid, "name": name} for pid, name in sorted(pharmacies, key=lambda p: p[1])],
+    }
+
+
+class CheckinRequest(BaseModel):
+    session_id: int
+    visit_uuid: str = Field(..., min_length=8, max_length=64)
+    pharmacy_id: int
+    checkin_at: Optional[datetime] = None
+    lat: Optional[float] = None
+    lng: Optional[float] = None
+    acc: Optional[float] = None
+
+
+@router.post("/visits/checkin")
+async def rep_checkin(data: CheckinRequest, db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
+    s = await _session(db, data.session_id)
+    if s.rep_user_id != current_user.id:
+        raise HTTPException(status_code=403, detail="هذه الجولة ليست لك")
+    if s.status != "active":
+        raise HTTPException(status_code=409, detail="الجولة ليست نشطة")
+    names = dict(await rep_pharmacies(db, s.representative_id))
+    if data.pharmacy_id not in names:
+        raise HTTPException(status_code=422, detail="صيدلية خارج منطقة المندوب")
+    v = await _visit(db, data.visit_uuid)
+    if v is None:
+        v = Coaching_visits(session_id=s.id, visit_uuid=data.visit_uuid, pharmacy_id=data.pharmacy_id, pharmacy_name=names[data.pharmacy_id])
+        db.add(v)
+    elif v.session_id != s.id or v.pharmacy_id != data.pharmacy_id:
+        raise HTTPException(status_code=400, detail="رمز الزيارة لا يطابق هذه الجولة")
+    v.checkin_at = _utc(data.checkin_at) or _now()
+    v.rep_lat, v.rep_lng, v.rep_acc = data.lat, data.lng, data.acc
+    _verify_position(v)
+    await db.commit()
+    return _visit_out(v)
+
+
+class JoinRequest(BaseModel):
+    qr: str = Field(..., max_length=300)
+    scanned_at: datetime
+    lat: Optional[float] = None
+    lng: Optional[float] = None
+    acc: Optional[float] = None
+
+
+@router.post("/visits/join")
+async def manager_join(data: JoinRequest, db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
+    """The manager scanned the rep's QR. May arrive hours later from an offline phone: the code is
+    judged against the phone's scan time, which must fall on the session's day."""
+    parts = data.qr.strip().split("|")
+    try:
+        session_id = int(parts[1])
+    except (IndexError, ValueError):
+        raise HTTPException(status_code=400, detail="هذا الرمز ليس رمز زيارة مزدوجة")
+    s = (await db.execute(select(Coaching_sessions).where(Coaching_sessions.id == session_id))).scalars().first()
+    if not s:
+        raise HTTPException(status_code=400, detail="الجولة غير موجودة أو انتهت")
+    if s.manager_user_id != current_user.id:
+        raise HTTPException(status_code=403, detail="هذه الجولة ليست لك")
+    scanned_at = _utc(data.scanned_at)
+    if scanned_at > _now() + timedelta(minutes=5) or scanned_at.astimezone(BAGHDAD).date().isoformat() != s.session_date:
+        raise HTTPException(status_code=400, detail="وقت المسح خارج يوم الجولة")
+    try:
+        qr = parse_and_verify(data.qr, lambda sid: s.session_secret if sid == s.id else None, scanned_at)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    v = await _visit(db, qr.visit_uuid)
+    if v is None:
+        if s.status != "active":
+            raise HTTPException(status_code=409, detail="الجولة ليست نشطة")
+        names = dict(await rep_pharmacies(db, s.representative_id))
+        v = Coaching_visits(session_id=s.id, visit_uuid=qr.visit_uuid, pharmacy_id=qr.pharmacy_id, pharmacy_name=names.get(qr.pharmacy_id))
+        db.add(v)
+    elif v.session_id != s.id or v.pharmacy_id != qr.pharmacy_id:
+        raise HTTPException(status_code=400, detail="رمز الزيارة لا يطابق هذه الجولة")
+    if v.scanned_at is None:
+        v.scanned_at = scanned_at
+    if data.lat is not None and data.lng is not None:
+        v.mgr_lat, v.mgr_lng, v.mgr_acc = data.lat, data.lng, data.acc
+    _verify_position(v)
+    await db.commit()
+    return _visit_out(v)
+
+
+@router.get("/visits/{visit_uuid}/status")
+async def visit_status(visit_uuid: str, db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
+    v = await _visit(db, visit_uuid)
+    if v is None:
+        return {"joined": False}
+    s = await _session(db, v.session_id)
+    if current_user.id not in (s.rep_user_id, s.manager_user_id):
+        raise HTTPException(status_code=403, detail="هذه الجولة ليست لك")
+    return {"joined": v.scanned_at is not None}
+
+
+class RatingRequest(BaseModel):
+    manager_role: str
+    scores: Dict[str, int]
+    note: Optional[str] = Field(None, max_length=1000)
+
+
+@router.put("/visits/{visit_uuid}/rating")
+async def rate_visit(visit_uuid: str, data: RatingRequest, db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
+    v = await _visit(db, visit_uuid)
+    if v is None or v.scanned_at is None:
+        raise HTTPException(status_code=404, detail="الزيارة لم تبدأ بمسح رمز المندوب")
+    s = await _session(db, v.session_id)
+    if s.manager_user_id != current_user.id:
+        raise HTTPException(status_code=403, detail="هذه الجولة ليست لك")
+    if s.status not in ("active", "ended"):
+        raise HTTPException(status_code=409, detail="أُرسل التقرير، لا يمكن تعديل التقييم")
+    if data.manager_role not in MANAGER_ROLES:
+        raise HTTPException(status_code=422, detail="دور المدير غير معروف")
+    criteria = set(_keys(await _load_options(db), "criterion"))
+    for key, value in data.scores.items():
+        if key not in criteria or not 1 <= value <= 5:
+            raise HTTPException(status_code=422, detail="الدرجات من 1 إلى 5 للمحاور المعروفة فقط")
+    v.manager_role = data.manager_role
+    v.scores_json = dumps(data.scores)
+    v.note = (data.note or "").strip() or None
+    v.rated_at = _now()
+    await db.commit()
+    return _visit_out(v)
