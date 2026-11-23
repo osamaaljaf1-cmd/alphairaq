@@ -24,6 +24,7 @@ from services.access import require_admin, require_view_any
 from services.area_scope import get_customer_scope
 from services.coaching_brief import BAGHDAD, build_brief, dumps, rep_pharmacies
 from services.coaching_qr import haversine_m, parse_and_verify, verification_flag
+from services.coaching_scoring import summarize
 from services.permission_check import resolve_user_role
 
 logger = logging.getLogger(__name__)
@@ -419,3 +420,206 @@ async def rate_visit(visit_uuid: str, data: RatingRequest, db: AsyncSession = De
     v.rated_at = _now()
     await db.commit()
     return _visit_out(v)
+
+
+# ---------------------------------------------------------------- report, sign-off, lists, notifications
+
+SIGNOFF_GRACE = timedelta(days=3)
+
+
+def _signoff_overdue(s: Coaching_sessions) -> bool:
+    return s.status == "sent" and s.sent_at is not None and _utc(s.sent_at) < _now() - SIGNOFF_GRACE
+
+
+def _day_bounds(session_date: str) -> tuple[datetime, datetime]:
+    start = datetime.fromisoformat(session_date).replace(tzinfo=BAGHDAD)
+    return start.astimezone(timezone.utc), (start + timedelta(days=1)).astimezone(timezone.utc)
+
+
+async def _can_view(db: AsyncSession, user: UserResponse, s: Coaching_sessions) -> None:
+    if user.id in (s.manager_user_id, s.rep_user_id):
+        return
+    role = await require_view_any(db, user, ("coaching",))
+    if role in ("rep", "manager"):
+        raise HTTPException(status_code=403, detail="هذه الجولة ليست لك")
+
+
+async def _link_rep_visits(db: AsyncSession, s: Coaching_sessions, visits: List[Coaching_visits]) -> None:
+    """Tie each joint visit to the rep's own pharmacy-visit log of that pharmacy on that day
+    (the rep fills it as on any other day, before or after the manager rates)."""
+    from models.activity_logs import Activity_logs
+
+    start, end = _day_bounds(s.session_date)
+    changed = False
+    for v in visits:
+        if v.rep_activity_log_id is not None:
+            continue
+        log_id = (await db.execute(
+            select(Activity_logs.id).where(
+                Activity_logs.type == "pharmacy_visit", Activity_logs.user_id == s.rep_user_id,
+                Activity_logs.pharmacy_id == v.pharmacy_id,
+                Activity_logs.timestamp >= start, Activity_logs.timestamp < end,
+            ).order_by(Activity_logs.timestamp.desc()).limit(1)
+        )).scalars().first()
+        if log_id is not None:
+            v.rep_activity_log_id = log_id
+            changed = True
+    if changed:
+        await db.commit()
+
+
+async def _criteria(db: AsyncSession, visits: List[Coaching_visits]) -> List[str]:
+    keys = _keys(await _load_options(db), "criterion")
+    for v in visits:  # a criterion the admin switched off later still shows on old reports
+        for k in _loads(v.scores_json, {}):
+            if k not in keys:
+                keys.append(k)
+    return keys
+
+
+def _summary_input(visits: List[Coaching_visits]) -> List[dict]:
+    return [{"manager_role": v.manager_role, "scores": _loads(v.scores_json, {})} for v in visits if v.scanned_at is not None]
+
+
+async def _session_detail(db: AsyncSession, s: Coaching_sessions) -> dict:
+    from models.orders import Orders
+
+    visits = (await db.execute(select(Coaching_visits).where(Coaching_visits.session_id == s.id).order_by(Coaching_visits.id))).scalars().all()
+    await _link_rep_visits(db, s, visits)
+    start, end = _day_bounds(s.session_date)
+    ordered = set()
+    if visits:
+        ordered = set((await db.execute(select(Orders.pharmacy_id).where(
+            Orders.representative_id == s.representative_id,
+            Orders.pharmacy_id.in_({v.pharmacy_id for v in visits}),
+            Orders.created_at >= start, Orders.created_at < end,
+        ))).scalars().all())
+
+    y, m = (int(x) for x in s.session_date[:7].split("-"))
+    prev = f"{y - 1}-12" if m == 1 else f"{y}-{m - 1:02d}"
+    prev_pcts = [p for p in (await db.execute(select(Coaching_sessions.overall_pct).where(
+        Coaching_sessions.representative_id == s.representative_id,
+        Coaching_sessions.status.in_(("sent", "signed_off")),
+        Coaching_sessions.session_date.like(prev + "-%"),
+    ))).scalars().all() if p is not None]
+
+    out = await _session_out(db, s)
+    out["visits"] = [dict(_visit_out(v), rep_visit_logged=v.rep_activity_log_id is not None, had_order=v.pharmacy_id in ordered) for v in visits]
+    out["summary"] = summarize(_summary_input(visits), s.route_time_score, await _criteria(db, visits))
+    out["last_month_pct"] = round(sum(prev_pcts) / len(prev_pcts), 1) if prev_pcts else None
+    out["signoff_overdue"] = _signoff_overdue(s)
+    return out
+
+
+@router.get("/sessions")
+async def list_sessions(
+    status: Optional[str] = Query(None),
+    db: AsyncSession = Depends(get_db),
+    current_user: UserResponse = Depends(get_current_user),
+):
+    role = await resolve_user_role(db, current_user)
+    q = select(Coaching_sessions)
+    if role == "rep":
+        q = q.where(Coaching_sessions.rep_user_id == current_user.id)
+    elif role == "manager":
+        q = q.where(Coaching_sessions.manager_user_id == current_user.id)
+    else:
+        await require_view_any(db, current_user, ("coaching",))
+    if status:
+        q = q.where(Coaching_sessions.status == status)
+    rows = (await db.execute(q.order_by(Coaching_sessions.id.desc()).limit(500))).scalars().all()
+    return [{
+        "id": s.id, "session_date": s.session_date, "status": s.status,
+        "representative_id": s.representative_id, "rep_name": await _display_name(db, s.rep_user_id),
+        "manager_name": await _display_name(db, s.manager_user_id),
+        "overall_pct": s.overall_pct, "signoff_overdue": _signoff_overdue(s),
+    } for s in rows]
+
+
+@router.get("/sessions/{session_id}")
+async def get_session(session_id: int, db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
+    s = await _session(db, session_id)
+    await _can_view(db, current_user, s)
+    return await _session_detail(db, s)
+
+
+class EndSessionRequest(BaseModel):
+    route_time_score: int = Field(..., ge=1, le=5)
+
+
+@router.post("/sessions/{session_id}/end")
+async def end_session(session_id: int, data: EndSessionRequest, db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
+    s = await _session(db, session_id)
+    if s.manager_user_id != current_user.id:
+        raise HTTPException(status_code=403, detail="هذه الجولة ليست لك")
+    if s.status != "active":
+        raise HTTPException(status_code=409, detail="الجولة ليست نشطة")
+    visits = (await db.execute(select(Coaching_visits).where(Coaching_visits.session_id == s.id))).scalars().all()
+    s.route_time_score = data.route_time_score
+    s.overall_pct = summarize(_summary_input(visits), s.route_time_score, await _criteria(db, visits))["overall_pct"]
+    s.status, s.ended_at = "ended", _now()
+    await db.commit()
+    return await _session_detail(db, s)
+
+
+class SendReportRequest(BaseModel):
+    strengths: List[str]
+    development_area: str
+    development_note: str = Field(..., max_length=500)
+
+
+@router.post("/sessions/{session_id}/send")
+async def send_report(session_id: int, data: SendReportRequest, db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
+    s = await _session(db, session_id)
+    if s.manager_user_id != current_user.id:
+        raise HTTPException(status_code=403, detail="هذه الجولة ليست لك")
+    if s.status != "ended":
+        raise HTTPException(status_code=409, detail="أنهِ الجولة أولاً" if s.status == "active" else "أُرسل التقرير مسبقاً")
+    options = await _load_options(db)
+    if len(data.strengths) != 2 or len(set(data.strengths)) != 2 or not set(data.strengths) <= set(_keys(options, "strength")):
+        raise HTTPException(status_code=422, detail="اختر نقطتي قوة مختلفتين")
+    if data.development_area not in _keys(options, "development"):
+        raise HTTPException(status_code=422, detail="اختر نقطة تطوير واحدة من القائمة")
+    if not data.development_note.strip():
+        raise HTTPException(status_code=422, detail="اكتب توجيهاً قصيراً للمندوب")
+    visits = (await db.execute(select(Coaching_visits).where(Coaching_visits.session_id == s.id))).scalars().all()
+    s.overall_pct = summarize(_summary_input(visits), s.route_time_score, await _criteria(db, visits))["overall_pct"]
+    s.strengths_json = dumps(data.strengths)
+    s.development_area = data.development_area
+    s.development_note = data.development_note.strip()
+    s.status, s.sent_at = "sent", _now()
+    await db.commit()
+    return await _session_detail(db, s)
+
+
+class SignRequest(BaseModel):
+    comment: Optional[str] = Field(None, max_length=500)
+
+
+@router.post("/sessions/{session_id}/sign")
+async def sign_report(session_id: int, data: SignRequest, db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
+    s = await _session(db, session_id)
+    if s.rep_user_id != current_user.id:
+        raise HTTPException(status_code=403, detail="التوقيع للمندوب نفسه فقط")
+    if s.status != "sent":
+        raise HTTPException(status_code=409, detail="التقرير موقّع مسبقاً" if s.status == "signed_off" else "التقرير لم يُرسل بعد")
+    s.rep_comment = (data.comment or "").strip() or None
+    s.status, s.signed_off_at = "signed_off", _now()
+    await db.commit()
+    return await _session_detail(db, s)
+
+
+@router.get("/notifications")
+async def coaching_notifications(db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
+    rows = (await db.execute(select(Coaching_sessions).where(
+        Coaching_sessions.rep_user_id == current_user.id, Coaching_sessions.status.in_(("active", "sent")),
+    ).order_by(Coaching_sessions.id.desc()))).scalars().all()
+    out = []
+    for s in rows:
+        if s.status == "active" and s.session_date == _today():
+            out.append({"kind": "session_started", "session_id": s.id, "at": s.started_at,
+                        "text": f"بدأ المدير {await _display_name(db, s.manager_user_id)} جولة زيارة مزدوجة معك اليوم"})
+        elif s.status == "sent":
+            out.append({"kind": "report_ready", "session_id": s.id, "at": s.sent_at,
+                        "text": "تقرير الزيارة المزدوجة وخطة التطوير جاهزة للاطلاع"})
+    return out
