@@ -268,12 +268,12 @@ _SEED_PAGES = (
     "dashboard", "orders", "returns", "agreements", "target", "customers",
     "items", "map", "chat", "admin_users", "permissions", "areas",
     "rep_operations", "doctor_visits", "pharmacy_visits", "debts",
-    "rep_activity_map", "rep_areas",
+    "rep_activity_map", "rep_areas", "coaching",
 )
 
 # A newly added page starts out with the same rights each role already has on
 # another page, so nobody loses access they had before the page was split off.
-_INHERIT_FROM = {"rep_areas": "permissions"}
+_INHERIT_FROM = {"rep_areas": "permissions", "coaching": "target"}
 
 # Action permissions (services/feature_permissions): seeded with what each role could already do
 _FEATURE_PAGES = tuple(FEATURES)
