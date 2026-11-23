@@ -1,7 +1,8 @@
 """Double visit (field coaching) — see models/coaching.py for the life of a session.
 
 Manager side: team, brief, start a session with a day plan, join a visit by scanning the rep's QR,
-rate it, end the day, send the report. Rep side: the active session (with the secret that signs the
+rate it, judge the previous plan and past training, end the day, send the report (with training
+needs), close a training once done. Rep side: the active session (with the secret that signs the
 QR), check-in, report sign-off, notifications. Admin: rename the option lists."""
 import json
 import logging
@@ -17,21 +18,24 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from core.database import get_db
 from dependencies.auth import get_current_user
 from models.app_users import App_users
-from models.coaching import DEFAULT_OPTIONS, MANAGER_ROLES, Coaching_options, Coaching_sessions, Coaching_visits
+from models.coaching import (
+    COMPLIANCE, DEFAULT_OPTIONS, MANAGER_ROLES, TRAINING_RESULTS, Coaching_options, Coaching_sessions,
+    Coaching_trainings, Coaching_visits,
+)
 from models.representatives import Representatives
 from schemas.auth import UserResponse
 from services.access import require_admin, require_view_any
 from services.area_scope import get_customer_scope
 from services.coaching_brief import BAGHDAD, build_brief, dumps, rep_pharmacies
 from services.coaching_qr import haversine_m, parse_and_verify, verification_flag
-from services.coaching_scoring import summarize
+from services.coaching_scoring import ROUTE_TIME_KEY, summarize
 from services.permission_check import resolve_user_role
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/v1/coaching", tags=["coaching"])
 
-OPTION_KINDS = ("criterion", "strength", "development", "goal")
+OPTION_KINDS = ("criterion", "strength", "development", "goal", "training")
 
 
 def _now() -> datetime:
@@ -80,8 +84,10 @@ async def _require_coach(db: AsyncSession, user: UserResponse, representative_id
 
 async def _load_options(db: AsyncSession, include_inactive: bool = False) -> Dict[str, List[dict]]:
     rows = (await db.execute(select(Coaching_options))).scalars().all()
-    if not rows:
-        for i, (kind, key, label) in enumerate(DEFAULT_OPTIONS):
+    have = {r.kind for r in rows}
+    missing = [(i, d) for i, d in enumerate(DEFAULT_OPTIONS) if d[0] not in have]  # a list added later gets its defaults too
+    if missing:
+        for i, (kind, key, label) in missing:
             db.add(Coaching_options(kind=kind, key=key, label=label, sort=i, active=True))
         await db.commit()
         rows = (await db.execute(select(Coaching_options))).scalars().all()
@@ -225,10 +231,14 @@ async def start_session(data: StartSessionRequest, db: AsyncSession = Depends(ge
 
     me = await _my_rep(db, current_user)
     brief = await build_brief(db, rep.id, _now())
+    prev_id = (await db.execute(select(Coaching_sessions.id).where(
+        Coaching_sessions.representative_id == rep.id, Coaching_sessions.status == "signed_off",
+    ).order_by(Coaching_sessions.signed_off_at.desc()).limit(1))).scalars().first()
     s = Coaching_sessions(
         manager_user_id=current_user.id, manager_rep_id=me.id if me else None,
         representative_id=rep.id, rep_user_id=rep.user_id, session_date=_today(), status="active",
         started_at=_now(), brief_json=dumps(brief), plan_json=dumps(plan), session_secret=secrets.token_hex(16),
+        prev_session_id=prev_id,
     )
     db.add(s)
     await db.commit()
@@ -482,6 +492,65 @@ def _summary_input(visits: List[Coaching_visits]) -> List[dict]:
     return [{"manager_role": v.manager_role, "scores": _loads(v.scores_json, {})} for v in visits if v.scanned_at is not None]
 
 
+def _area_pct(summary: dict, area: str) -> Optional[float]:
+    """One skill as a percentage of the day: a criterion's mean, or the day-level route/time score."""
+    if area == ROUTE_TIME_KEY:
+        value = summary.get("route_time")
+    else:
+        value = summary.get("per_criterion", {}).get(area)
+    return round(value / 5 * 100, 1) if value is not None else None
+
+
+async def _prev_plan(db: AsyncSession, s: Coaching_sessions, summary: dict) -> Optional[dict]:
+    """The development point agreed on the rep's last signed day, its score then and today, and the
+    manager's verdict on whether the rep applied it."""
+    if not s.prev_session_id:
+        return None
+    prev = await db.get(Coaching_sessions, s.prev_session_id)
+    if not prev or not prev.development_area:
+        return None
+    prev_visits = (await db.execute(select(Coaching_visits).where(Coaching_visits.session_id == prev.id))).scalars().all()
+    prev_summary = summarize(_summary_input(prev_visits), prev.route_time_score, await _criteria(db, prev_visits))
+    return {
+        "session_id": prev.id, "session_date": prev.session_date,
+        "area": prev.development_area, "note": prev.development_note,
+        "before_pct": _area_pct(prev_summary, prev.development_area),
+        "today_pct": _area_pct(summary, prev.development_area),
+        "compliance": s.prev_plan_compliance, "compliance_note": s.prev_plan_note,
+    }
+
+
+def _training_out(t: Coaching_trainings, rep_name: Optional[str] = None) -> dict:
+    out = {
+        "id": t.id, "session_id": t.session_id, "representative_id": t.representative_id,
+        "topic": t.topic, "note": t.note, "status": t.status, "created_at": t.created_at,
+        "trained_at": t.trained_at, "trained_note": t.trained_note,
+        "check_session_id": t.check_session_id, "check_result": t.check_result,
+        "check_note": t.check_note, "checked_at": t.checked_at,
+    }
+    if rep_name is not None:
+        out["rep_name"] = rep_name
+    return out
+
+
+async def _followup_trainings(db: AsyncSession, s: Coaching_sessions) -> tuple[list, list]:
+    """(to judge on this day, flagged but not trained yet). Once the report is sent, only what this
+    day actually judged stays on it."""
+    judged = (await db.execute(select(Coaching_trainings).where(
+        Coaching_trainings.check_session_id == s.id).order_by(Coaching_trainings.id))).scalars().all()
+    if s.status not in ("active", "ended"):
+        return list(judged), []
+    waiting = (await db.execute(select(Coaching_trainings).where(
+        Coaching_trainings.representative_id == s.representative_id, Coaching_trainings.status == "trained",
+        Coaching_trainings.check_session_id.is_(None), Coaching_trainings.session_id != s.id,
+    ).order_by(Coaching_trainings.id))).scalars().all()
+    still_open = (await db.execute(select(Coaching_trainings).where(
+        Coaching_trainings.representative_id == s.representative_id, Coaching_trainings.status == "open",
+        Coaching_trainings.session_id != s.id,
+    ).order_by(Coaching_trainings.id))).scalars().all()
+    return list(judged) + list(waiting), list(still_open)
+
+
 async def _session_detail(db: AsyncSession, s: Coaching_sessions) -> dict:
     from models.orders import Orders
 
@@ -509,6 +578,13 @@ async def _session_detail(db: AsyncSession, s: Coaching_sessions) -> dict:
     out["summary"] = summarize(_summary_input(visits), s.route_time_score, await _criteria(db, visits))
     out["last_month_pct"] = round(sum(prev_pcts) / len(prev_pcts), 1) if prev_pcts else None
     out["signoff_overdue"] = _signoff_overdue(s)
+    out["prev_plan"] = await _prev_plan(db, s, out["summary"])
+    to_check, still_open = await _followup_trainings(db, s)
+    out["trainings_to_check"] = [_training_out(t) for t in to_check]
+    out["trainings_open"] = [_training_out(t) for t in still_open]
+    out["training_needs"] = [_training_out(t) for t in (await db.execute(
+        select(Coaching_trainings).where(Coaching_trainings.session_id == s.id).order_by(Coaching_trainings.id)
+    )).scalars().all()]
     return out
 
 
@@ -547,7 +623,50 @@ async def get_session(session_id: int, db: AsyncSession = Depends(get_db), curre
     return await _session_detail(db, s)
 
 
-class EndSessionRequest(BaseModel):
+class TrainingCheck(BaseModel):
+    training_id: int
+    result: str
+    note: Optional[str] = Field(None, max_length=500)
+
+
+class FollowupRequest(BaseModel):
+    prev_plan_compliance: Optional[str] = None
+    prev_plan_note: Optional[str] = Field(None, max_length=500)
+    training_checks: List[TrainingCheck] = []
+
+
+async def _apply_followup(db: AsyncSession, s: Coaching_sessions, data: FollowupRequest) -> None:
+    """The manager's verdicts during the day: was the last development point applied, and did each
+    finished training change anything. Can be answered again until the report is sent."""
+    if data.prev_plan_compliance is not None:
+        if data.prev_plan_compliance not in COMPLIANCE:
+            raise HTTPException(status_code=422, detail="اختر: التزم أو التزم جزئياً أو لم يلتزم")
+        s.prev_plan_compliance = data.prev_plan_compliance
+        s.prev_plan_note = (data.prev_plan_note or "").strip() or None
+    to_check = {t.id: t for t in (await _followup_trainings(db, s))[0]}
+    for c in data.training_checks:
+        t = to_check.get(c.training_id)
+        if t is None:
+            raise HTTPException(status_code=422, detail="هذا التدريب ليس للمتابعة في هذه الجولة")
+        if c.result not in TRAINING_RESULTS:
+            raise HTTPException(status_code=422, detail="اختر: تم التعديل أو لم يلتزم")
+        t.status, t.check_session_id, t.check_result = "verified", s.id, c.result
+        t.check_note, t.checked_at = (c.note or "").strip() or None, _now()
+
+
+@router.put("/sessions/{session_id}/followup")
+async def set_followup(session_id: int, data: FollowupRequest, db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
+    s = await _session(db, session_id)
+    if s.manager_user_id != current_user.id:
+        raise HTTPException(status_code=403, detail="هذه الجولة ليست لك")
+    if s.status not in ("active", "ended"):
+        raise HTTPException(status_code=409, detail="أُرسل التقرير، لا يمكن تعديل المتابعة")
+    await _apply_followup(db, s, data)
+    await db.commit()
+    return await _session_detail(db, s)
+
+
+class EndSessionRequest(FollowupRequest):
     route_time_score: int = Field(..., ge=1, le=5)
 
 
@@ -558,6 +677,13 @@ async def end_session(session_id: int, data: EndSessionRequest, db: AsyncSession
         raise HTTPException(status_code=403, detail="هذه الجولة ليست لك")
     if s.status != "active":
         raise HTTPException(status_code=409, detail="الجولة ليست نشطة")
+    await _apply_followup(db, s, data)
+    if s.prev_plan_compliance is None and await _prev_plan(db, s, {}) is not None:
+        await db.rollback()
+        raise HTTPException(status_code=422, detail="حدّد هل التزم المندوب بخطة التطوير السابقة")
+    if any(t.check_result is None for t in (await _followup_trainings(db, s))[0]):
+        await db.rollback()
+        raise HTTPException(status_code=422, detail="حدّد هل طبّق المندوب ما تدرّب عليه")
     visits = (await db.execute(select(Coaching_visits).where(Coaching_visits.session_id == s.id))).scalars().all()
     s.route_time_score = data.route_time_score
     s.overall_pct = summarize(_summary_input(visits), s.route_time_score, await _criteria(db, visits))["overall_pct"]
@@ -566,10 +692,16 @@ async def end_session(session_id: int, data: EndSessionRequest, db: AsyncSession
     return await _session_detail(db, s)
 
 
+class TrainingNeed(BaseModel):
+    topic: str
+    note: Optional[str] = Field(None, max_length=500)
+
+
 class SendReportRequest(BaseModel):
     strengths: List[str]
     development_area: str
     development_note: str = Field(..., max_length=500)
+    training_needs: List[TrainingNeed] = []
 
 
 @router.post("/sessions/{session_id}/send")
@@ -586,6 +718,15 @@ async def send_report(session_id: int, data: SendReportRequest, db: AsyncSession
         raise HTTPException(status_code=422, detail="اختر نقطة تطوير واحدة من القائمة")
     if not data.development_note.strip():
         raise HTTPException(status_code=422, detail="اكتب توجيهاً قصيراً للمندوب")
+    topics = [n.topic for n in data.training_needs]
+    if len(set(topics)) != len(topics) or not set(topics) <= set(_keys(options, "training")):
+        raise HTTPException(status_code=422, detail="اختر مواضيع التدريب من القائمة، كل موضوع مرة واحدة")
+    for n in data.training_needs:
+        db.add(Coaching_trainings(
+            session_id=s.id, representative_id=s.representative_id, rep_user_id=s.rep_user_id,
+            manager_user_id=s.manager_user_id, topic=n.topic, note=(n.note or "").strip() or None,
+            status="open", created_at=_now(),
+        ))
     visits = (await db.execute(select(Coaching_visits).where(Coaching_visits.session_id == s.id))).scalars().all()
     s.overall_pct = summarize(_summary_input(visits), s.route_time_score, await _criteria(db, visits))["overall_pct"]
     s.strengths_json = dumps(data.strengths)
@@ -626,4 +767,59 @@ async def coaching_notifications(db: AsyncSession = Depends(get_db), current_use
         elif s.status == "sent":
             out.append({"kind": "report_ready", "session_id": s.id, "at": s.sent_at,
                         "text": "تقرير الزيارة المزدوجة وخطة التطوير جاهزة للاطلاع"})
+    # the manager who flagged a training need sees it until he marks the training done
+    due = (await db.execute(select(Coaching_trainings).where(
+        Coaching_trainings.manager_user_id == current_user.id, Coaching_trainings.status == "open",
+    ).order_by(Coaching_trainings.id))).scalars().all()
+    if due:
+        labels = {o["key"]: o["label"] for o in (await _load_options(db, include_inactive=True))["training"]}
+        names: Dict[str, str] = {}
+        for t in due:
+            if t.rep_user_id not in names:
+                names[t.rep_user_id] = await _display_name(db, t.rep_user_id)
+            out.append({"kind": "training_due", "session_id": t.session_id, "training_id": t.id, "at": t.created_at,
+                        "text": f"{names[t.rep_user_id]} يحتاج تدريب على {labels.get(t.topic, t.topic)}"})
     return out
+
+
+# ---------------------------------------------------------------- training needs
+
+@router.get("/trainings")
+async def list_trainings(
+    status: Optional[str] = Query(None),
+    db: AsyncSession = Depends(get_db),
+    current_user: UserResponse = Depends(get_current_user),
+):
+    role = await require_view_any(db, current_user, ("coaching",))
+    q = select(Coaching_trainings)
+    if role == "rep":
+        q = q.where(Coaching_trainings.rep_user_id == current_user.id)
+    elif role == "manager":
+        team = await _team_ids(db, current_user)
+        if team is not None:
+            q = q.where((Coaching_trainings.manager_user_id == current_user.id) | Coaching_trainings.representative_id.in_(team or [-1]))
+    if status:
+        q = q.where(Coaching_trainings.status == status)
+    rows = (await db.execute(q.order_by(Coaching_trainings.id).limit(500))).scalars().all()
+    names: Dict[str, str] = {}
+    for uid in {t.rep_user_id for t in rows}:
+        names[uid] = await _display_name(db, uid)
+    return [_training_out(t, names[t.rep_user_id]) for t in rows]
+
+
+class TrainingDoneRequest(BaseModel):
+    note: Optional[str] = Field(None, max_length=500)
+
+
+@router.post("/trainings/{training_id}/done")
+async def training_done(training_id: int, data: TrainingDoneRequest, db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
+    t = await db.get(Coaching_trainings, training_id)
+    if t is None:
+        raise HTTPException(status_code=404, detail="التدريب غير موجود")
+    await _require_coach(db, current_user, t.representative_id)
+    if t.status != "open":
+        raise HTTPException(status_code=409, detail="أُغلق هذا التدريب مسبقاً")
+    t.status, t.trained_at, t.trained_by = "trained", _now(), current_user.id
+    t.trained_note = (data.note or "").strip() or None
+    await db.commit()
+    return _training_out(t, await _display_name(db, t.rep_user_id))

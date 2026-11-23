@@ -3,8 +3,13 @@ visit they did together and sends the rep an end-of-day report the rep signs off
 
 A session goes active -> ended -> sent -> signed_off. Each joint visit starts with the manager
 scanning the rotating QR on the rep's phone (services/coaching_qr.py), which proves they stood
-together. The option lists (criteria, strengths, development areas, plan goals) live in
-coaching_options so the admin can rename them."""
+together. The option lists (criteria, strengths, development areas, plan goals, training topics)
+live in coaching_options so the admin can rename them.
+
+Follow-up between days: a new day remembers the rep's last signed day (prev_session_id) and the
+manager judges whether its development point was applied. A report may also flag training needs
+(coaching_trainings): each stays an open alert for the manager until he marks the training done,
+and the next double visit with that rep asks whether the training changed anything."""
 from core.database import Base
 from sqlalchemy import Boolean, Column, DateTime, Float, Integer, String, UniqueConstraint
 
@@ -33,6 +38,9 @@ class Coaching_sessions(Base):
     development_note = Column(String, nullable=True)
     rep_comment = Column(String, nullable=True)
     session_secret = Column(String, nullable=False)  # signs the rep's QR codes; only the rep's phone gets it
+    prev_session_id = Column(Integer, nullable=True)  # the rep's last signed day when this one started
+    prev_plan_compliance = Column(String, nullable=True)  # complied | partial | not_complied
+    prev_plan_note = Column(String, nullable=True)
 
 
 class Coaching_visits(Base):
@@ -61,12 +69,36 @@ class Coaching_visits(Base):
     rated_at = Column(DateTime(timezone=True), nullable=True)
 
 
+class Coaching_trainings(Base):
+    """A training need flagged in a report: open -> trained (manager closes it) -> verified (judged
+    at the next double visit with the rep)."""
+    __tablename__ = "coaching_trainings"
+    __table_args__ = {"extend_existing": True}
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True, nullable=False)
+    session_id = Column(Integer, nullable=False, index=True)  # the report that flagged it
+    representative_id = Column(Integer, nullable=False, index=True)
+    rep_user_id = Column(String, nullable=False)
+    manager_user_id = Column(String, nullable=False, index=True)
+    topic = Column(String, nullable=False)  # coaching_options kind "training"
+    note = Column(String, nullable=True)
+    status = Column(String, nullable=False, default="open")  # open | trained | verified
+    created_at = Column(DateTime(timezone=True), nullable=True)
+    trained_at = Column(DateTime(timezone=True), nullable=True)
+    trained_by = Column(String, nullable=True)
+    trained_note = Column(String, nullable=True)
+    check_session_id = Column(Integer, nullable=True)  # the double visit that judged it
+    check_result = Column(String, nullable=True)  # improved | not_complied
+    check_note = Column(String, nullable=True)
+    checked_at = Column(DateTime(timezone=True), nullable=True)
+
+
 class Coaching_options(Base):
     __tablename__ = "coaching_options"
     __table_args__ = (UniqueConstraint("kind", "key", name="uq_coaching_option"), {"extend_existing": True})
 
     id = Column(Integer, primary_key=True, index=True, autoincrement=True, nullable=False)
-    kind = Column(String, nullable=False)  # criterion | strength | development | goal
+    kind = Column(String, nullable=False)  # criterion | strength | development | goal | training
     key = Column(String, nullable=False)
     label = Column(String, nullable=False)
     sort = Column(Integer, nullable=False, default=0)
@@ -74,6 +106,8 @@ class Coaching_options(Base):
 
 
 MANAGER_ROLES = ("observer", "partial", "model")  # مراقب فقط / تدخل جزئي / نموذج عملي
+COMPLIANCE = ("complied", "partial", "not_complied")  # التزم / التزم جزئياً / لم يلتزم
+TRAINING_RESULTS = ("improved", "not_complied")  # تم التعديل / لم يلتزم
 ROUTE_TIME_KEY = "route_time"
 ROUTE_TIME_LABEL = "إدارة الوقت والالتزام بالمسار"
 
@@ -95,5 +129,8 @@ DEFAULT_OPTIONS = (
         ("goal", "collect_debt", "تحصيل دين"),
         ("goal", "order", "طلبية"),
         ("goal", "other", "أخرى"),
+        ("training", "negotiation_skill", "طريقة التفاوض"),
+        ("training", "presentation", "طريقة العرض"),
+        ("training", "product_competitors", "معلومات الآيتم والمنافسين"),
     ]
 )
