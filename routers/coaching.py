@@ -19,7 +19,7 @@ from core.database import get_db
 from dependencies.auth import get_current_user
 from models.app_users import App_users
 from models.coaching import (
-    COMPLIANCE, DEFAULT_OPTIONS, MANAGER_ROLES, TRAINING_RESULTS, Coaching_options, Coaching_plan_items,
+    COMPLIANCE, DEFAULT_OPTIONS, GOAL_RESULTS, MANAGER_ROLES, TRAINING_RESULTS, Coaching_options, Coaching_plan_items,
     Coaching_sessions, Coaching_trainings, Coaching_visits,
 )
 from models.areas import Areas
@@ -31,13 +31,14 @@ from services.area_scope import expand_area_ids, get_customer_scope
 from services.coaching_brief import BAGHDAD, build_brief, dumps, rep_pharmacies
 from services.coaching_qr import haversine_m, parse_and_verify, verification_flag
 from services.coaching_scoring import ROUTE_TIME_KEY, summarize
+from models.coaching import ROUTE_TIME_LABEL
 from services.permission_check import resolve_user_role
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/v1/coaching", tags=["coaching"])
 
-OPTION_KINDS = ("criterion", "strength", "development", "goal", "training")
+OPTION_KINDS = ("criterion", "strength", "development", "goal", "training", "reason")
 
 
 def _now() -> datetime:
@@ -126,7 +127,25 @@ async def _session_out(db: AsyncSession, s: Coaching_sessions) -> dict:
         "development_area": s.development_area,
         "development_note": s.development_note,
         "rep_comment": s.rep_comment,
+        "visit_reason": s.visit_reason,
+        "focus": _loads(s.focus_json, []),
+        "success_measure": s.success_measure,
+        "goal_result": s.goal_result,
+        "goal_note": s.goal_note,
     }
+
+
+async def _check_setup(db: AsyncSession, visit_reason: Optional[str], focus: Optional[List[str]], required: bool) -> None:
+    """The pre-coaching setup: a known reason and one or two distinct skills to coach."""
+    if not required and visit_reason is None and not focus:
+        return
+    options = await _load_options(db)
+    if visit_reason not in _keys(options, "reason"):
+        raise HTTPException(status_code=422, detail="اختر سبب النزول")
+    skills = set(_keys(options, "criterion")) | {ROUTE_TIME_KEY}
+    focus = focus or []
+    if not 1 <= len(focus) <= 2 or len(set(focus)) != len(focus) or not set(focus) <= skills:
+        raise HTTPException(status_code=422, detail="اختر محور تركيز واحد أو اثنين")
 
 
 # ---------------------------------------------------------------- team, brief, options
@@ -205,6 +224,9 @@ class PlanItem(BaseModel):
 class StartSessionRequest(BaseModel):
     representative_id: int
     plan: List[PlanItem] = []
+    visit_reason: Optional[str] = None
+    focus: List[str] = []
+    success_measure: Optional[str] = Field(None, max_length=300)
 
 
 @router.post("/sessions")
@@ -218,6 +240,7 @@ async def start_session(data: StartSessionRequest, db: AsyncSession = Depends(ge
     ))).scalars().first()
     if busy:
         raise HTTPException(status_code=409, detail="لديك جولة نشطة، أنهِها قبل بدء جولة جديدة")
+    await _check_setup(db, data.visit_reason, data.focus, required=True)
 
     options = await _load_options(db)
     goals = set(_keys(options, "goal"))
@@ -240,7 +263,8 @@ async def start_session(data: StartSessionRequest, db: AsyncSession = Depends(ge
         manager_user_id=current_user.id, manager_rep_id=me.id if me else None,
         representative_id=rep.id, rep_user_id=rep.user_id, session_date=_today(), status="active",
         started_at=_now(), brief_json=dumps(brief), plan_json=dumps(plan), session_secret=secrets.token_hex(16),
-        prev_session_id=prev_id,
+        prev_session_id=prev_id, visit_reason=data.visit_reason, focus_json=dumps(data.focus),
+        success_measure=(data.success_measure or "").strip() or None,
     )
     db.add(s)
     await db.commit()
@@ -304,7 +328,12 @@ async def my_active_session(db: AsyncSession = Depends(get_db), current_user: Us
     if not s:
         return None
     pharmacies = await rep_pharmacies(db, s.representative_id)
+    options = await _load_options(db, include_inactive=True)
+    skill_labels = {o["key"]: o["label"] for o in options["criterion"]} | {ROUTE_TIME_KEY: ROUTE_TIME_LABEL}
     return {
+        "reason_label": next((o["label"] for o in options["reason"] if o["key"] == s.visit_reason), None),
+        "focus_labels": [skill_labels.get(k, k) for k in _loads(s.focus_json, [])],
+        "success_measure": s.success_measure,
         "session_id": s.id,
         "manager_name": await _display_name(db, s.manager_user_id),
         "session_secret": s.session_secret,
@@ -635,6 +664,8 @@ class FollowupRequest(BaseModel):
     prev_plan_compliance: Optional[str] = None
     prev_plan_note: Optional[str] = Field(None, max_length=500)
     training_checks: List[TrainingCheck] = []
+    goal_result: Optional[str] = None
+    goal_note: Optional[str] = Field(None, max_length=500)
 
 
 async def _apply_followup(db: AsyncSession, s: Coaching_sessions, data: FollowupRequest) -> None:
@@ -645,6 +676,11 @@ async def _apply_followup(db: AsyncSession, s: Coaching_sessions, data: Followup
             raise HTTPException(status_code=422, detail="اختر: التزم أو التزم جزئياً أو لم يلتزم")
         s.prev_plan_compliance = data.prev_plan_compliance
         s.prev_plan_note = (data.prev_plan_note or "").strip() or None
+    if data.goal_result is not None:
+        if data.goal_result not in GOAL_RESULTS:
+            raise HTTPException(status_code=422, detail="اختر: تحقق أو تحقق جزئياً أو لم يتحقق")
+        s.goal_result = data.goal_result
+        s.goal_note = (data.goal_note or "").strip() or None
     to_check = {t.id: t for t in (await _followup_trainings(db, s))[0]}
     for c in data.training_checks:
         t = to_check.get(c.training_id)
@@ -686,6 +722,9 @@ async def end_session(session_id: int, data: EndSessionRequest, db: AsyncSession
     if any(t.check_result is None for t in (await _followup_trainings(db, s))[0]):
         await db.rollback()
         raise HTTPException(status_code=422, detail="حدّد هل طبّق المندوب ما تدرّب عليه")
+    if _loads(s.focus_json, []) and s.goal_result is None:
+        await db.rollback()
+        raise HTTPException(status_code=422, detail="حدّد هل تحقق هدف اليوم")
     visits = (await db.execute(select(Coaching_visits).where(Coaching_visits.session_id == s.id))).scalars().all()
     s.route_time_score = data.route_time_score
     s.overall_pct = summarize(_summary_input(visits), s.route_time_score, await _criteria(db, visits))["overall_pct"]
@@ -872,6 +911,7 @@ async def _plan_rows(db: AsyncSession, manager_user_id: str, start: str, end: st
         "id": r.id, "plan_date": r.plan_date, "representative_id": r.representative_id,
         "rep_name": reps.get(r.representative_id) or "", "area_id": r.area_id,
         "area_name": areas.get(r.area_id) if r.area_id else None, "note": r.note,
+        "visit_reason": r.visit_reason, "focus": _loads(r.focus_json, []), "success_measure": r.success_measure,
         "done": (r.plan_date, r.representative_id) in ran,
     } for r in rows]
 
@@ -899,12 +939,16 @@ class PlanEntryRequest(BaseModel):
     representative_id: int
     area_id: Optional[int] = None
     note: Optional[str] = Field(None, max_length=300)
+    visit_reason: Optional[str] = None
+    focus: List[str] = []
+    success_measure: Optional[str] = Field(None, max_length=300)
 
 
 @router.post("/plan")
 async def add_plan_entry(data: PlanEntryRequest, db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
     await _require_coach(db, current_user, data.representative_id)
     day = _iso_day(data.plan_date)
+    await _check_setup(db, data.visit_reason, data.focus, required=False)
     if not (await db.execute(select(Representatives.id).where(Representatives.id == data.representative_id))).scalars().first():
         raise HTTPException(status_code=404, detail="المندوب غير موجود")
     if data.area_id is not None:
@@ -918,7 +962,9 @@ async def add_plan_entry(data: PlanEntryRequest, db: AsyncSession = Depends(get_
     if dup:
         raise HTTPException(status_code=409, detail="هذا المندوب موجود في خطة هذا اليوم")
     item = Coaching_plan_items(manager_user_id=current_user.id, plan_date=day, representative_id=data.representative_id,
-                               area_id=data.area_id, note=(data.note or "").strip() or None, created_at=_now())
+                               area_id=data.area_id, note=(data.note or "").strip() or None, created_at=_now(),
+                               visit_reason=data.visit_reason, focus_json=dumps(data.focus) if data.focus else None,
+                               success_measure=(data.success_measure or "").strip() or None)
     db.add(item)
     await db.commit()
     return next(p for p in await _plan_rows(db, current_user.id, day, day) if p["id"] == item.id)

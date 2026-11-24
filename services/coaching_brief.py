@@ -182,12 +182,45 @@ async def build_brief(db: AsyncSession, representative_id: int, now: datetime) -
     if last and last.development_area:
         last_development = {"area": last.development_area, "note": last.development_note, "session_date": last.session_date}
 
+    # --- pre-coaching suggestions: the agreed development point, the weakest skill last time, and
+    # a negotiation training waiting to be checked
+    suggested_focus: list[str] = []
+    if last_development:
+        suggested_focus.append(last_development["area"])
+    if last:
+        from models.coaching import Coaching_visits
+        from services.coaching_scoring import summarize
+        prev_visits = (await db.execute(select(Coaching_visits).where(Coaching_visits.session_id == last.id))).scalars().all()
+        rows = [{"manager_role": v.manager_role, "scores": json.loads(v.scores_json) if v.scores_json else {}}
+                for v in prev_visits if v.scanned_at is not None]
+        keys = sorted({k for r in rows for k in r["scores"]})
+        lowest = summarize(rows, last.route_time_score, keys)["lowest"]
+        if lowest and lowest not in suggested_focus:
+            suggested_focus.append(lowest)
+    from models.coaching import Coaching_trainings
+    waiting = (await db.execute(select(Coaching_trainings.topic).where(
+        Coaching_trainings.representative_id == representative_id, Coaching_trainings.status == "trained",
+        Coaching_trainings.check_session_id.is_(None),
+    ))).scalars().all()
+    if "negotiation_skill" in waiting and "negotiation" not in suggested_focus:
+        suggested_focus.insert(0, "negotiation")
+    if waiting:
+        suggested_reason = "training_followup"
+    elif last_development:
+        suggested_reason = "dev_followup"
+    elif last is None:
+        suggested_reason = None
+    else:
+        suggested_reason = "low_target" if target_pct is not None and target_pct < expected_pct else None
+
     return {
         "year": year, "month": month, "expected_pct": expected_pct,
         "target_amount": target_amount, "net_sales": net_sales, "target_pct": target_pct,
         "lagging": lagging,
         "overdue_customers": overdue_list[:MAX_OVERDUE],
         "last_development": last_development,
+        "suggested_focus": suggested_focus[:2],
+        "suggested_reason": suggested_reason,
         "area_pharmacies": area_pharmacies,
     }
 

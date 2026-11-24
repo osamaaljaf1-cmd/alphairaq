@@ -41,6 +41,12 @@ class Coaching_sessions(Base):
     prev_session_id = Column(Integer, nullable=True)  # the rep's last signed day when this one started
     prev_plan_compliance = Column(String, nullable=True)  # complied | partial | not_complied
     prev_plan_note = Column(String, nullable=True)
+    # pre-coaching setup: why this day, which 1-2 skills to coach, what counts as success
+    visit_reason = Column(String, nullable=True)  # coaching_options kind "reason"
+    focus_json = Column(String, nullable=True)  # [skill key] - criteria or route_time
+    success_measure = Column(String, nullable=True)
+    goal_result = Column(String, nullable=True)  # achieved | partial | not_achieved (end of day)
+    goal_note = Column(String, nullable=True)
 
 
 class Coaching_visits(Base):
@@ -106,6 +112,9 @@ class Coaching_plan_items(Base):
     representative_id = Column(Integer, nullable=False)
     area_id = Column(Integer, nullable=True)
     note = Column(String, nullable=True)
+    visit_reason = Column(String, nullable=True)  # the setup can be prepared ahead with the plan
+    focus_json = Column(String, nullable=True)
+    success_measure = Column(String, nullable=True)
     created_at = Column(DateTime(timezone=True), nullable=True)
 
 
@@ -114,7 +123,7 @@ class Coaching_options(Base):
     __table_args__ = (UniqueConstraint("kind", "key", name="uq_coaching_option"), {"extend_existing": True})
 
     id = Column(Integer, primary_key=True, index=True, autoincrement=True, nullable=False)
-    kind = Column(String, nullable=False)  # criterion | strength | development | goal | training
+    kind = Column(String, nullable=False)  # criterion | strength | development | goal | training | reason
     key = Column(String, nullable=False)
     label = Column(String, nullable=False)
     sort = Column(Integer, nullable=False, default=0)
@@ -124,6 +133,7 @@ class Coaching_options(Base):
 MANAGER_ROLES = ("observer", "partial", "model")  # مراقب فقط / تدخل جزئي / نموذج عملي
 COMPLIANCE = ("complied", "partial", "not_complied")  # التزم / التزم جزئياً / لم يلتزم
 TRAINING_RESULTS = ("improved", "not_complied")  # تم التعديل / لم يلتزم
+GOAL_RESULTS = ("achieved", "partial", "not_achieved")  # تحقق / تحقق جزئياً / لم يتحقق
 ROUTE_TIME_KEY = "route_time"
 ROUTE_TIME_LABEL = "إدارة الوقت والالتزام بالمسار"
 
@@ -148,5 +158,10 @@ DEFAULT_OPTIONS = (
         ("training", "negotiation_skill", "طريقة التفاوض"),
         ("training", "presentation", "طريقة العرض"),
         ("training", "product_competitors", "معلومات الآيتم والمنافسين"),
+        ("reason", "low_target", "تاركت منخفض"),
+        ("reason", "dev_followup", "متابعة خطة تطوير"),
+        ("reason", "training_followup", "متابعة تدريب"),
+        ("reason", "new_rep", "مندوب جديد"),
+        ("reason", "other", "أخرى"),
     ]
 )
