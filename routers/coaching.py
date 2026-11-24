@@ -74,7 +74,7 @@ async def _team_ids(db: AsyncSession, user: UserResponse) -> Optional[List[int]]
 async def _require_coach(db: AsyncSession, user: UserResponse, representative_id: Optional[int] = None) -> Optional[str]:
     role = await require_view_any(db, user, ("coaching",))
     if role not in ("manager", "admin", None):  # other roles only read the reports
-        raise HTTPException(status_code=403, detail="الزيارة المزدوجة يبدؤها المدير")
+        raise HTTPException(status_code=403, detail="الـ Double Visit يبدؤها المدير")
     if representative_id is not None:
         team = await _team_ids(db, user)
         if team is not None and representative_id not in team:
@@ -360,7 +360,7 @@ async def manager_join(data: JoinRequest, db: AsyncSession = Depends(get_db), cu
     try:
         session_id = int(parts[1])
     except (IndexError, ValueError):
-        raise HTTPException(status_code=400, detail="هذا الرمز ليس رمز زيارة مزدوجة")
+        raise HTTPException(status_code=400, detail="هذا الرمز ليس رمز Double Visit")
     s = (await db.execute(select(Coaching_sessions).where(Coaching_sessions.id == session_id))).scalars().first()
     if not s:
         raise HTTPException(status_code=400, detail="الجولة غير موجودة أو انتهت")
@@ -763,10 +763,10 @@ async def coaching_notifications(db: AsyncSession = Depends(get_db), current_use
     for s in rows:
         if s.status == "active" and s.session_date == _today():
             out.append({"kind": "session_started", "session_id": s.id, "at": s.started_at,
-                        "text": f"بدأ المدير {await _display_name(db, s.manager_user_id)} جولة زيارة مزدوجة معك اليوم"})
+                        "text": f"بدأ المدير {await _display_name(db, s.manager_user_id)} جولة Double Visit معك اليوم"})
         elif s.status == "sent":
             out.append({"kind": "report_ready", "session_id": s.id, "at": s.sent_at,
-                        "text": "تقرير الزيارة المزدوجة وخطة التطوير جاهزة للاطلاع"})
+                        "text": "تقرير Double Visit وخطة التطوير جاهزة للاطلاع"})
     # the manager who flagged a training need sees it until he marks the training done
     due = (await db.execute(select(Coaching_trainings).where(
         Coaching_trainings.manager_user_id == current_user.id, Coaching_trainings.status == "open",

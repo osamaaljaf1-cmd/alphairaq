@@ -35,7 +35,7 @@ def qr_sign(secret: str, message: str) -> str:
 def parse_and_verify(payload: str, secret_for: Callable[[int], Optional[str]], scanned_at: datetime) -> QrData:
     parts = (payload or "").strip().split("|")
     if len(parts) != 6 or parts[0] != "dv1":
-        raise ValueError("هذا الرمز ليس رمز زيارة مزدوجة")
+        raise ValueError("هذا الرمز ليس رمز Double Visit")
     try:
         data = QrData(int(parts[1]), parts[2], int(parts[3]), int(parts[4]))
     except ValueError:
