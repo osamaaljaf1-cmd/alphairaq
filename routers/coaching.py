@@ -7,7 +7,7 @@ QR), check-in, report sign-off, notifications. Admin: rename the option lists.""
 import json
 import logging
 import secrets
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -19,13 +19,15 @@ from core.database import get_db
 from dependencies.auth import get_current_user
 from models.app_users import App_users
 from models.coaching import (
-    COMPLIANCE, DEFAULT_OPTIONS, MANAGER_ROLES, TRAINING_RESULTS, Coaching_options, Coaching_sessions,
-    Coaching_trainings, Coaching_visits,
+    COMPLIANCE, DEFAULT_OPTIONS, MANAGER_ROLES, TRAINING_RESULTS, Coaching_options, Coaching_plan_items,
+    Coaching_sessions, Coaching_trainings, Coaching_visits,
 )
+from models.areas import Areas
+from models.representative_areas import Representative_areas
 from models.representatives import Representatives
 from schemas.auth import UserResponse
 from services.access import require_admin, require_view_any
-from services.area_scope import get_customer_scope
+from services.area_scope import expand_area_ids, get_customer_scope
 from services.coaching_brief import BAGHDAD, build_brief, dumps, rep_pharmacies
 from services.coaching_qr import haversine_m, parse_and_verify, verification_flag
 from services.coaching_scoring import ROUTE_TIME_KEY, summarize
@@ -767,6 +769,13 @@ async def coaching_notifications(db: AsyncSession = Depends(get_db), current_use
         elif s.status == "sent":
             out.append({"kind": "report_ready", "session_id": s.id, "at": s.sent_at,
                         "text": "تقرير Double Visit وخطة التطوير جاهزة للاطلاع"})
+    # the manager's plan for today, until he runs that day (never shown to the rep)
+    for p in await _plan_rows(db, current_user.id, _today(), _today()):
+        if not p["done"]:
+            where = f" — {p['area_name']}" if p["area_name"] else ""
+            out.append({"kind": "plan_today", "session_id": None, "plan_id": p["id"],
+                        "representative_id": p["representative_id"], "area_id": p["area_id"], "at": None,
+                        "text": f"خطتك اليوم: Double Visit مع {p['rep_name']}{where}"})
     # the manager who flagged a training need sees it until he marks the training done
     due = (await db.execute(select(Coaching_trainings).where(
         Coaching_trainings.manager_user_id == current_user.id, Coaching_trainings.status == "open",
@@ -823,3 +832,105 @@ async def training_done(training_id: int, data: TrainingDoneRequest, db: AsyncSe
     t.trained_note = (data.note or "").strip() or None
     await db.commit()
     return _training_out(t, await _display_name(db, t.rep_user_id))
+
+
+# ---------------------------------------------------------------- rep areas, week plan (manager only)
+
+async def _rep_area_groups(db: AsyncSession, representative_id: int) -> List[dict]:
+    """The areas the rep works, each with the ids it covers (itself and every sub-area)."""
+    direct = set((await db.execute(select(Representative_areas.area_id).where(
+        Representative_areas.representative_id == representative_id))).scalars().all())
+    names = dict((await db.execute(select(Areas.id, Areas.name).where(Areas.id.in_(direct or {-1})))).all())
+    out = []
+    for aid in sorted(direct, key=lambda a: names.get(a) or ""):
+        out.append({"id": aid, "name": names.get(aid) or "", "area_ids": sorted(await expand_area_ids(db, {aid}))})
+    return out
+
+
+@router.get("/rep-areas")
+async def rep_areas(representative_id: int = Query(...), db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
+    await _require_coach(db, current_user, representative_id)
+    return await _rep_area_groups(db, representative_id)
+
+
+async def _plan_rows(db: AsyncSession, manager_user_id: str, start: str, end: str) -> List[dict]:
+    rows = (await db.execute(select(Coaching_plan_items).where(
+        Coaching_plan_items.manager_user_id == manager_user_id,
+        Coaching_plan_items.plan_date >= start, Coaching_plan_items.plan_date <= end,
+    ).order_by(Coaching_plan_items.plan_date, Coaching_plan_items.id))).scalars().all()
+    if not rows:
+        return []
+    reps = dict((await db.execute(select(Representatives.id, Representatives.name).where(
+        Representatives.id.in_({r.representative_id for r in rows})))).all())
+    area_ids = {r.area_id for r in rows if r.area_id}
+    areas = dict((await db.execute(select(Areas.id, Areas.name).where(Areas.id.in_(area_ids or {-1})))).all())
+    ran = set((await db.execute(select(Coaching_sessions.session_date, Coaching_sessions.representative_id).where(
+        Coaching_sessions.manager_user_id == manager_user_id,
+        Coaching_sessions.session_date >= start, Coaching_sessions.session_date <= end,
+    ))).all())
+    return [{
+        "id": r.id, "plan_date": r.plan_date, "representative_id": r.representative_id,
+        "rep_name": reps.get(r.representative_id) or "", "area_id": r.area_id,
+        "area_name": areas.get(r.area_id) if r.area_id else None, "note": r.note,
+        "done": (r.plan_date, r.representative_id) in ran,
+    } for r in rows]
+
+
+def _iso_day(value: str) -> str:
+    try:
+        return date.fromisoformat(value).isoformat()
+    except ValueError:
+        raise HTTPException(status_code=422, detail="تاريخ غير صحيح")
+
+
+@router.get("/plan")
+async def get_plan(
+    start: str = Query(...),
+    end: str = Query(...),
+    db: AsyncSession = Depends(get_db),
+    current_user: UserResponse = Depends(get_current_user),
+):
+    await _require_coach(db, current_user)
+    return await _plan_rows(db, current_user.id, _iso_day(start), _iso_day(end))
+
+
+class PlanEntryRequest(BaseModel):
+    plan_date: str
+    representative_id: int
+    area_id: Optional[int] = None
+    note: Optional[str] = Field(None, max_length=300)
+
+
+@router.post("/plan")
+async def add_plan_entry(data: PlanEntryRequest, db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
+    await _require_coach(db, current_user, data.representative_id)
+    day = _iso_day(data.plan_date)
+    if not (await db.execute(select(Representatives.id).where(Representatives.id == data.representative_id))).scalars().first():
+        raise HTTPException(status_code=404, detail="المندوب غير موجود")
+    if data.area_id is not None:
+        allowed = {a for g in await _rep_area_groups(db, data.representative_id) for a in g["area_ids"]}
+        if data.area_id not in allowed:
+            raise HTTPException(status_code=422, detail="المنطقة ليست من مناطق هذا المندوب")
+    dup = (await db.execute(select(Coaching_plan_items.id).where(
+        Coaching_plan_items.manager_user_id == current_user.id, Coaching_plan_items.plan_date == day,
+        Coaching_plan_items.representative_id == data.representative_id,
+    ))).scalars().first()
+    if dup:
+        raise HTTPException(status_code=409, detail="هذا المندوب موجود في خطة هذا اليوم")
+    item = Coaching_plan_items(manager_user_id=current_user.id, plan_date=day, representative_id=data.representative_id,
+                               area_id=data.area_id, note=(data.note or "").strip() or None, created_at=_now())
+    db.add(item)
+    await db.commit()
+    return next(p for p in await _plan_rows(db, current_user.id, day, day) if p["id"] == item.id)
+
+
+@router.delete("/plan/{plan_id}")
+async def delete_plan_entry(plan_id: int, db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
+    item = await db.get(Coaching_plan_items, plan_id)
+    if item is None:
+        raise HTTPException(status_code=404, detail="غير موجود في الخطة")
+    if item.manager_user_id != current_user.id:
+        raise HTTPException(status_code=403, detail="هذه الخطة ليست لك")
+    await db.delete(item)
+    await db.commit()
+    return {"ok": True}

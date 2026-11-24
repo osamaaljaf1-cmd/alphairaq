@@ -93,6 +93,22 @@ class Coaching_trainings(Base):
     checked_at = Column(DateTime(timezone=True), nullable=True)
 
 
+class Coaching_plan_items(Base):
+    """The manager's week plan: which rep (and area) he goes out with on which day. Only the manager
+    sees it — the rep learns of a double visit when it starts."""
+    __tablename__ = "coaching_plan_items"
+    __table_args__ = (UniqueConstraint("manager_user_id", "plan_date", "representative_id", name="uq_coaching_plan_day_rep"),
+                      {"extend_existing": True})
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True, nullable=False)
+    manager_user_id = Column(String, nullable=False, index=True)
+    plan_date = Column(String, nullable=False, index=True)  # YYYY-MM-DD, Baghdad day
+    representative_id = Column(Integer, nullable=False)
+    area_id = Column(Integer, nullable=True)
+    note = Column(String, nullable=True)
+    created_at = Column(DateTime(timezone=True), nullable=True)
+
+
 class Coaching_options(Base):
     __tablename__ = "coaching_options"
     __table_args__ = (UniqueConstraint("kind", "key", name="uq_coaching_option"), {"extend_existing": True})

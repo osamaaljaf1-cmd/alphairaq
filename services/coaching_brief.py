@@ -162,8 +162,11 @@ async def build_brief(db: AsyncSession, representative_id: int, now: datetime) -
     lag_ids = [l["product_id"] for l in lagging]
     lag_names = {l["product_id"]: l["name"] for l in lagging}
     overdue_by_id = {o["pharmacy_id"]: o["overdue_amount"] for o in overdue_list}
+    area_of = dict((await db.execute(
+        select(Pharmacies.id, Pharmacies.area_id).where(Pharmacies.id.in_([pid for pid, _ in pharmacies] or [-1]))
+    )).all())
     area_pharmacies = [
-        {"id": pid, "name": name, "overdue_amount": overdue_by_id.get(pid),
+        {"id": pid, "name": name, "area_id": area_of.get(pid), "overdue_amount": overdue_by_id.get(pid),
          "missing_products": [lag_names[p] for p in lag_ids if p not in bought.get(pid, set())]}
         for pid, name in pharmacies
     ]
