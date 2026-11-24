@@ -128,13 +128,17 @@ async def build_brief(db: AsyncSession, representative_id: int, now: datetime) -
     target_pct = round(net_sales / target_amount * 100, 1) if target_amount else None
 
     lagging = []
+    peers: dict[int, dict[int, float]] = {}
     if product_targets:
+        from services.coaching_insights import median, month_achievement
+        peers = (await month_achievement(db, year, month))["products"]
         for pid, tq in product_targets.items():
             achieved = sold.get(pid, 0)
             pct = round(achieved / tq * 100, 1)
             if pct < expected_pct:
+                peer_pct = median(v for r, v in peers.get(pid, {}).items() if r != representative_id)
                 lagging.append({"product_id": pid, "name": names.get(pid, f"#{pid}"), "target_qty": tq,
-                                "achieved_qty": achieved, "pct": pct, "expected_pct": expected_pct})
+                                "achieved_qty": achieved, "pct": pct, "expected_pct": expected_pct, "peer_pct": peer_pct})
         lagging.sort(key=lambda x: (x["pct"] - x["expected_pct"], x["product_id"]))
         lagging = lagging[:MAX_LAGGING]
 

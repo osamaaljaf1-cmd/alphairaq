@@ -47,6 +47,9 @@ class Coaching_sessions(Base):
     success_measure = Column(String, nullable=True)
     goal_result = Column(String, nullable=True)  # achieved | partial | not_achieved (end of day)
     goal_note = Column(String, nullable=True)
+    # what outside the rep's hands hit the weeks after the day (coaching_options kind "external")
+    external_factor = Column(String, nullable=True)
+    external_note = Column(String, nullable=True)
 
 
 class Coaching_visits(Base):
@@ -118,12 +121,21 @@ class Coaching_plan_items(Base):
     created_at = Column(DateTime(timezone=True), nullable=True)
 
 
+class Coaching_settings(Base):
+    """Admin-set numbers of the rep evaluation page (see services/coaching_insights.SETTINGS_DEFAULTS)."""
+    __tablename__ = "coaching_settings"
+    __table_args__ = {"extend_existing": True}
+
+    key = Column(String, primary_key=True)
+    value = Column(Float, nullable=True)
+
+
 class Coaching_options(Base):
     __tablename__ = "coaching_options"
     __table_args__ = (UniqueConstraint("kind", "key", name="uq_coaching_option"), {"extend_existing": True})
 
     id = Column(Integer, primary_key=True, index=True, autoincrement=True, nullable=False)
-    kind = Column(String, nullable=False)  # criterion | strength | development | goal | training | reason
+    kind = Column(String, nullable=False)  # criterion | strength | development | goal | training | reason | external
     key = Column(String, nullable=False)
     label = Column(String, nullable=False)
     sort = Column(Integer, nullable=False, default=0)
@@ -163,5 +175,8 @@ DEFAULT_OPTIONS = (
         ("reason", "training_followup", "متابعة تدريب"),
         ("reason", "new_rep", "مندوب جديد"),
         ("reason", "other", "أخرى"),
+        ("external", "market", "منافس أو ظروف سوق"),
+        ("external", "stock_out", "انقطاع أو نقص البضاعة"),
+        ("external", "other", "أخرى"),
     ]
 )

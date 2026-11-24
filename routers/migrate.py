@@ -268,7 +268,7 @@ _SEED_PAGES = (
     "dashboard", "orders", "returns", "agreements", "target", "customers",
     "items", "map", "chat", "admin_users", "permissions", "areas",
     "rep_operations", "doctor_visits", "pharmacy_visits", "debts",
-    "rep_activity_map", "rep_areas", "coaching",
+    "rep_activity_map", "rep_areas", "coaching", "rep_evaluation",
 )
 
 # A newly added page starts out with the same rights each role already has on
@@ -280,6 +280,9 @@ _FEATURE_PAGES = tuple(FEATURES)
 
 # Pages that should have can_view=True for ALL roles by default
 _DEFAULT_VIEW_ALL_PAGES = frozenset({"doctor_visits", "pharmacy_visits"})
+
+# Pages a few roles see from the start (the admin always does); the rest get them in the matrix
+_DEFAULT_VIEW_ROLES = {"rep_evaluation": frozenset({"manager"})}
 
 
 @router.post("/seed-permissions")
@@ -335,7 +338,7 @@ async def seed_permissions(
         if inherited is not None:
             return dict(inherited)
         return {
-            "can_view": role == "admin" or page in _DEFAULT_VIEW_ALL_PAGES,
+            "can_view": role == "admin" or page in _DEFAULT_VIEW_ALL_PAGES or role in _DEFAULT_VIEW_ROLES.get(page, ()),
             "can_add": False, "can_edit": False, "can_delete": False,
             "can_import": False, "can_export": False,
         }

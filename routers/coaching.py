@@ -38,7 +38,7 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/v1/coaching", tags=["coaching"])
 
-OPTION_KINDS = ("criterion", "strength", "development", "goal", "training", "reason")
+OPTION_KINDS = ("criterion", "strength", "development", "goal", "training", "reason", "external")
 
 
 def _now() -> datetime:
@@ -132,6 +132,8 @@ async def _session_out(db: AsyncSession, s: Coaching_sessions) -> dict:
         "success_measure": s.success_measure,
         "goal_result": s.goal_result,
         "goal_note": s.goal_note,
+        "external_factor": s.external_factor,
+        "external_note": s.external_note,
     }
 
 

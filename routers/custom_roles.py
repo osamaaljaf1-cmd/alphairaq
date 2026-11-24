@@ -21,7 +21,7 @@ _ALL_PAGES = (
     "dashboard", "orders", "returns", "agreements", "target", "customers",
     "items", "map", "chat", "admin_users", "permissions", "areas",
     "rep_operations", "doctor_visits", "pharmacy_visits", "debts",
-    "rep_activity_map", "coaching",
+    "rep_activity_map", "coaching", "rep_evaluation",
 )
 
 _FIXED_ROLES = {"admin", "manager", "rep", "accounting", "delivery", "scientific", "sales"}
