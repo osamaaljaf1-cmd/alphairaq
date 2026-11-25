@@ -36,6 +36,8 @@ FEATURES: Dict[str, dict] = {
     "debts_handover": {"inherit": ("debts", "delete")},
     # customers
     "customers_merge": {"inherit": ("customers", "delete")},
+    # double visit: the rep sees the scores of his reports (otherwise only what happened and what to work on)
+    "coaching_rep_scores": {"roles": ("rep",)},
 }
 
 

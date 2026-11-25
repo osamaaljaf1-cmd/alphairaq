@@ -32,6 +32,7 @@ from services.coaching_brief import BAGHDAD, build_brief, dumps, rep_pharmacies
 from services.coaching_qr import haversine_m, parse_and_verify, verification_flag
 from services.coaching_scoring import ROUTE_TIME_KEY, summarize
 from models.coaching import ROUTE_TIME_LABEL
+from services.feature_permissions import has_feature
 from services.permission_check import resolve_user_role
 
 logger = logging.getLogger(__name__)
@@ -621,6 +622,34 @@ async def _session_detail(db: AsyncSession, s: Coaching_sessions) -> dict:
     return out
 
 
+def _hide_scores(out: dict) -> dict:
+    """A rep without the coaching_rep_scores permission reads what happened and what to work on —
+    strengths, the development point, notes, goals and verdicts — but no number or ranking."""
+    out.update(overall_pct=None, route_time_score=None, last_month_pct=None, scores_hidden=True)
+    sm = out.get("summary")
+    if sm:
+        out["summary"] = dict(sm, overall_pct=None, route_time=None, top=None, lowest=None,
+                              per_criterion={k: None for k in sm.get("per_criterion", {})})
+    out["visits"] = [dict(v, scores={}) for v in out.get("visits", [])]
+    if out.get("prev_plan"):
+        out["prev_plan"] = dict(out["prev_plan"], before_pct=None, today_pct=None)
+    return out
+
+
+async def _rep_hidden(db: AsyncSession, user: UserResponse) -> bool:
+    """True when this user is a rep whose role may not see coaching scores."""
+    role = await resolve_user_role(db, user)
+    return role == "rep" and not await has_feature(db, role, "coaching_rep_scores")
+
+
+async def _detail_for(db: AsyncSession, user: UserResponse, s: Coaching_sessions) -> dict:
+    out = await _session_detail(db, s)
+    if user.id == s.rep_user_id and user.id != s.manager_user_id and await _rep_hidden(db, user):
+        return _hide_scores(out)
+    out["scores_hidden"] = False
+    return out
+
+
 @router.get("/sessions")
 async def list_sessions(
     status: Optional[str] = Query(None),
@@ -641,11 +670,12 @@ async def list_sessions(
     names: Dict[str, str] = {}
     for uid in {r.rep_user_id for r in rows} | {r.manager_user_id for r in rows}:
         names[uid] = await _display_name(db, uid)  # once per person, not twice per row
+    hidden = role == "rep" and await _rep_hidden(db, current_user)
     return [{
         "id": s.id, "session_date": s.session_date, "status": s.status,
         "representative_id": s.representative_id, "rep_name": names.get(s.rep_user_id, ""),
         "manager_name": names.get(s.manager_user_id, ""),
-        "overall_pct": s.overall_pct, "signoff_overdue": _signoff_overdue(s),
+        "overall_pct": None if hidden else s.overall_pct, "signoff_overdue": _signoff_overdue(s),
     } for s in rows]
 
 
@@ -653,7 +683,7 @@ async def list_sessions(
 async def get_session(session_id: int, db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
     s = await _session(db, session_id)
     await _can_view(db, current_user, s)
-    return await _session_detail(db, s)
+    return await _detail_for(db, current_user, s)
 
 
 class TrainingCheck(BaseModel):
@@ -794,7 +824,7 @@ async def sign_report(session_id: int, data: SignRequest, db: AsyncSession = Dep
     s.rep_comment = (data.comment or "").strip() or None
     s.status, s.signed_off_at = "signed_off", _now()
     await db.commit()
-    return await _session_detail(db, s)
+    return await _detail_for(db, current_user, s)
 
 
 @router.get("/notifications")
