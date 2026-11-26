@@ -1,0 +1,379 @@
+"""Cycle Plan (permission page "cycle_plan"): the rep's monthly cycle by territory, the weekly plan
+(one area per day, sent to the manager for approval) with a territory card for each day, and the
+customer classification (Tier + Loyalty) the manager may override.
+
+A rep works on his own plan; a manager reads and approves his team's (rep_id); other roles with
+the page read anyone's. See services/cycle_plan.py and services/customer_classification.py."""
+import logging
+from datetime import date, datetime, timedelta, timezone
+from typing import Dict, Optional
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel, Field
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from core.database import get_db
+from dependencies.auth import get_current_user
+from models.areas import Areas
+from models.cycle import LOYALTY, TIERS, Customer_classifications, Cycle_week_days, Cycle_weeks
+from models.doctors import Doctors
+from models.pharmacies import Pharmacies
+from models.representatives import Representatives
+from routers.coaching import _display_name, _rep_area_groups, _team_ids
+from schemas.auth import UserResponse
+from services.access import require_view_any
+from services.area_scope import get_customer_scope
+from services.coaching_brief import BAGHDAD
+from services.customer_classification import classify, pharmacy_auto
+from services.cycle_plan import get_settings, territory_card
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter(prefix="/api/v1/cycle", tags=["cycle-plan"])
+
+PAGE = "cycle_plan"
+SATURDAY = 5  # date.weekday()
+WORK_DAYS = 6  # Saturday to Thursday
+
+
+def _today() -> date:
+    return datetime.now(timezone.utc).astimezone(BAGHDAD).date()
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _day(value: str) -> date:
+    try:
+        return date.fromisoformat(value)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=422, detail="تاريخ غير صحيح")
+
+
+async def _target_rep(db: AsyncSession, user: UserResponse, rep_id: Optional[int]) -> Representatives:
+    """The rep whose plan is read: a rep's own; a manager's team member; anyone for other roles."""
+    role = await require_view_any(db, user, (PAGE,))
+    me = (await db.execute(select(Representatives).where(Representatives.user_id == user.id))).scalars().first()
+    if role == "rep":
+        if not me or (rep_id is not None and rep_id != me.id):
+            raise HTTPException(status_code=403, detail="هذه الخطة ليست لك")
+        return me
+    if rep_id is None:
+        raise HTTPException(status_code=422, detail="اختر المندوب")
+    if role == "manager":
+        team = await _team_ids(db, user)
+        if team is not None and rep_id not in team:
+            raise HTTPException(status_code=403, detail="هذا المندوب ليس من فريقك")
+    rep = await db.get(Representatives, rep_id)
+    if not rep or not rep.user_id:
+        raise HTTPException(status_code=404, detail="المندوب غير موجود")
+    return rep
+
+
+async def _area_ids_of(db: AsyncSession, rep: Representatives) -> Dict[int, dict]:
+    return {g["id"]: g for g in await _rep_area_groups(db, rep.id)}
+
+
+# ---------------------------------------------------------------- classification
+
+@router.get("/classification")
+async def get_classification(kind: str = Query("pharmacy"), db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
+    """The classes of the customers this user can see (a rep's / a manager's team / everyone)."""
+    if kind not in ("pharmacy", "doctor"):
+        raise HTTPException(status_code=422, detail="نوع غير معروف")
+    await require_view_any(db, current_user, (PAGE,))
+    scope = await get_customer_scope(db, current_user)
+    model = Pharmacies if kind == "pharmacy" else Doctors
+    q = select(model.id, model.name)
+    if not scope.unrestricted:
+        q = q.where(scope.customer_filter(model))
+    rows = (await db.execute(q.order_by(model.name))).all()
+    settings = await get_settings(db)
+    cls = await classify(db, kind, [r[0] for r in rows], _today(), int(settings["credit_days"]))
+    return [dict(cls[i], name=name, kind=kind) for i, name in rows]
+
+
+class ClassificationRequest(BaseModel):
+    kind: str
+    customer_id: int
+    tier: Optional[str] = None
+    loyalty: Optional[str] = None
+
+
+async def _can_classify(db: AsyncSession, user: UserResponse, kind: str, customer_id: int) -> None:
+    role = await require_view_any(db, user, (PAGE,))
+    if role not in ("manager", "admin", None):
+        raise HTTPException(status_code=403, detail="التصنيف يعدّله المدير")
+    model = Pharmacies if kind == "pharmacy" else Doctors
+    row = await db.get(model, customer_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="الزبون غير موجود")
+    if role == "manager" and not (await get_customer_scope(db, user)).covers(row.area_id, row.representative_id):
+        raise HTTPException(status_code=403, detail="هذا الزبون ليس ضمن فريقك")
+
+
+@router.put("/classification")
+async def set_classification(data: ClassificationRequest, db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
+    if data.kind not in ("pharmacy", "doctor"):
+        raise HTTPException(status_code=422, detail="نوع غير معروف")
+    if (data.tier and data.tier not in TIERS) or (data.loyalty and data.loyalty not in LOYALTY) or not (data.tier or data.loyalty):
+        raise HTTPException(status_code=422, detail="اختر التصنيف (A/B/C) أو الولاء")
+    await _can_classify(db, current_user, data.kind, data.customer_id)
+    row = (await db.execute(select(Customer_classifications).where(
+        Customer_classifications.kind == data.kind, Customer_classifications.customer_id == data.customer_id))).scalars().first()
+    if row is None:
+        row = Customer_classifications(kind=data.kind, customer_id=data.customer_id)
+        db.add(row)
+    if data.tier:
+        row.tier = data.tier
+    if data.loyalty:
+        row.loyalty = data.loyalty
+    row.set_by, row.set_at = current_user.id, _now()
+    await db.commit()
+    settings = await get_settings(db)
+    return (await classify(db, data.kind, [data.customer_id], _today(), int(settings["credit_days"])))[data.customer_id]
+
+
+@router.delete("/classification/{kind}/{customer_id}")
+async def reset_classification(kind: str, customer_id: int, db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
+    """Back to the computed class."""
+    if kind not in ("pharmacy", "doctor"):
+        raise HTTPException(status_code=422, detail="نوع غير معروف")
+    await _can_classify(db, current_user, kind, customer_id)
+    row = (await db.execute(select(Customer_classifications).where(
+        Customer_classifications.kind == kind, Customer_classifications.customer_id == customer_id))).scalars().first()
+    if row is not None:
+        await db.delete(row)
+        await db.commit()
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------- monthly overview, territory card
+
+@router.get("/overview")
+async def cycle_overview(
+    month: Optional[str] = Query(None),
+    rep_id: Optional[int] = Query(None),
+    db: AsyncSession = Depends(get_db),
+    current_user: UserResponse = Depends(get_current_user),
+):
+    """The cycle by territory: accounts, visits required by tier vs done, coverage, A/B accounts
+    overdue for a visit, and what is due for collection."""
+    rep = await _target_rep(db, current_user, rep_id)
+    today = _today()
+    if month:
+        try:
+            y, m = (int(x) for x in month.split("-"))
+            day = date(y, m, 1)
+        except ValueError:
+            raise HTTPException(status_code=422, detail="الشهر بصيغة YYYY-MM")
+        day = today if (y, m) == (today.year, today.month) else (date(y + (m == 12), m % 12 + 1, 1) - timedelta(days=1))
+    else:
+        day = today
+    settings = await get_settings(db)
+    auto = await pharmacy_auto(db, today, int(settings["credit_days"]))
+    areas = []
+    for g in (await _area_ids_of(db, rep)).values():
+        card = await territory_card(db, rep.user_id, g["area_ids"], day, settings, auto)
+        c = card["coverage"]
+        areas.append({
+            "area_id": g["id"], "name": g["name"], "accounts": c["accounts"], "visited": c["visited"],
+            "required_visits": c["required_visits"], "done_visits": c["done_visits"],
+            "coverage_pct": round(c["visited"] / c["accounts"] * 100, 1) if c["accounts"] else None,
+            "overdue_priority": len(card["overdue_priority"]),
+            "collections_due": len(card["collections"]["appointments"]),
+            "overdue_amount": card["collections"]["overdue_amount"],
+        })
+    tot = lambda k: sum(a[k] for a in areas)  # noqa: E731
+    return {
+        "rep_id": rep.id, "rep_name": rep.name, "month": f"{day.year}-{day.month:02d}",
+        "areas": areas,
+        "totals": {"accounts": tot("accounts"), "visited": tot("visited"), "required_visits": tot("required_visits"),
+                   "done_visits": tot("done_visits"), "collections_due": tot("collections_due"),
+                   "overdue_amount": round(tot("overdue_amount"), 2)},
+        "settings": settings,
+    }
+
+
+@router.get("/territory")
+async def cycle_territory(
+    area_id: int = Query(...),
+    date_: str = Query(..., alias="date"),
+    rep_id: Optional[int] = Query(None),
+    db: AsyncSession = Depends(get_db),
+    current_user: UserResponse = Depends(get_current_user),
+):
+    """The territory intelligence card of one of the rep's areas on a day."""
+    rep = await _target_rep(db, current_user, rep_id)
+    groups = await _area_ids_of(db, rep)
+    allowed = {a for g in groups.values() for a in g["area_ids"]}
+    if area_id not in allowed:
+        raise HTTPException(status_code=403, detail="المنطقة ليست من مناطق المندوب")
+    area_ids = groups[area_id]["area_ids"] if area_id in groups else [area_id]
+    settings = await get_settings(db)
+    card = await territory_card(db, rep.user_id, area_ids, _day(date_), settings)
+    name = (await db.execute(select(Areas.name).where(Areas.id == area_id))).scalar()
+    return {"area_id": area_id, "area_name": name, "date": date_, **card}
+
+
+# ---------------------------------------------------------------- weekly plan + approval
+
+async def _week_out(db: AsyncSession, w: Optional[Cycle_weeks], rep: Representatives, week_start: str) -> dict:
+    days = []
+    if w is not None:
+        rows = (await db.execute(select(Cycle_week_days).where(Cycle_week_days.week_id == w.id).order_by(Cycle_week_days.plan_date))).scalars().all()
+        names = dict((await db.execute(select(Areas.id, Areas.name).where(Areas.id.in_({d.area_id for d in rows} or {-1})))).all())
+        days = [{"plan_date": d.plan_date, "area_id": d.area_id, "area_name": names.get(d.area_id), "note": d.note} for d in rows]
+    return {
+        "id": w.id if w else None, "representative_id": rep.id, "rep_name": rep.name, "week_start": week_start,
+        "status": w.status if w else "draft", "days": days,
+        "submitted_at": w.submitted_at if w else None, "decided_at": w.decided_at if w else None,
+        "approved_by_name": (await _display_name(db, w.decided_by)) if w and w.decided_by else None,
+        "manager_note": w.manager_note if w else None,
+    }
+
+
+def _saturday(value: str) -> date:
+    d = _day(value)
+    if d.weekday() != SATURDAY:
+        raise HTTPException(status_code=422, detail="الأسبوع يبدأ يوم السبت")
+    return d
+
+
+async def _week(db: AsyncSession, rep_id: int, week_start: str) -> Optional[Cycle_weeks]:
+    return (await db.execute(select(Cycle_weeks).where(
+        Cycle_weeks.representative_id == rep_id, Cycle_weeks.week_start == week_start))).scalars().first()
+
+
+@router.get("/weeks")
+async def get_week(week_start: str = Query(...), rep_id: Optional[int] = Query(None), db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
+    rep = await _target_rep(db, current_user, rep_id)
+    ws = _saturday(week_start).isoformat()
+    return await _week_out(db, await _week(db, rep.id, ws), rep, ws)
+
+
+class WeekDayRequest(BaseModel):
+    plan_date: str
+    area_id: Optional[int] = None  # None removes the day
+    note: Optional[str] = Field(None, max_length=300)
+
+
+async def _my_rep(db: AsyncSession, user: UserResponse) -> Representatives:
+    role = await require_view_any(db, user, (PAGE,))
+    me = (await db.execute(select(Representatives).where(Representatives.user_id == user.id))).scalars().first()
+    if role != "rep" or not me:
+        raise HTTPException(status_code=403, detail="المندوب يضع خطته، والمدير يعتمدها")
+    return me
+
+
+@router.put("/weeks/{week_start}/days")
+async def set_week_day(week_start: str, data: WeekDayRequest, db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
+    ws = _saturday(week_start)
+    rep = await _my_rep(db, current_user)
+    d = _day(data.plan_date)
+    if not 0 <= (d - ws).days < WORK_DAYS:
+        raise HTTPException(status_code=422, detail="اليوم خارج هذا الأسبوع")
+    if data.area_id is not None:
+        allowed = {a for g in (await _area_ids_of(db, rep)).values() for a in g["area_ids"]}
+        if data.area_id not in allowed:
+            raise HTTPException(status_code=422, detail="المنطقة ليست من مناطقك")
+    w = await _week(db, rep.id, ws.isoformat())
+    if w is None:
+        w = Cycle_weeks(representative_id=rep.id, rep_user_id=rep.user_id, week_start=ws.isoformat(), status="draft")
+        db.add(w)
+        await db.flush()
+    if w.status not in ("draft", "rejected"):
+        raise HTTPException(status_code=409, detail="الخطة مرسلة للاعتماد، لا يمكن تعديلها")
+    row = (await db.execute(select(Cycle_week_days).where(Cycle_week_days.week_id == w.id, Cycle_week_days.plan_date == d.isoformat()))).scalars().first()
+    if data.area_id is None:
+        if row is not None:
+            await db.delete(row)
+    elif row is None:
+        db.add(Cycle_week_days(week_id=w.id, plan_date=d.isoformat(), area_id=data.area_id, note=(data.note or "").strip() or None))
+    else:
+        row.area_id, row.note = data.area_id, (data.note or "").strip() or None
+    await db.commit()
+    return await _week_out(db, w, rep, ws.isoformat())
+
+
+@router.post("/weeks/{week_start}/submit")
+async def submit_week(week_start: str, db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
+    ws = _saturday(week_start).isoformat()
+    rep = await _my_rep(db, current_user)
+    w = await _week(db, rep.id, ws)
+    if w is None or not (await db.execute(select(Cycle_week_days.id).where(Cycle_week_days.week_id == w.id))).first():
+        raise HTTPException(status_code=422, detail="حدّد منطقة يوم واحد على الأقل")
+    if w.status not in ("draft", "rejected"):
+        raise HTTPException(status_code=409, detail="الخطة مرسلة مسبقاً")
+    w.status, w.submitted_at = "submitted", _now()
+    await db.commit()
+    return await _week_out(db, w, rep, ws)
+
+
+@router.get("/approvals")
+async def pending_approvals(db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
+    """Weekly plans waiting for this manager (his team), or for an admin (everyone)."""
+    role = await require_view_any(db, current_user, (PAGE,))
+    if role not in ("manager", "admin", None):
+        raise HTTPException(status_code=403, detail="الاعتماد للمدير")
+    q = select(Cycle_weeks).where(Cycle_weeks.status == "submitted")
+    team = await _team_ids(db, current_user) if role == "manager" else None
+    if team is not None:
+        q = q.where(Cycle_weeks.representative_id.in_(team or [-1]))
+    out = []
+    for w in (await db.execute(q.order_by(Cycle_weeks.week_start, Cycle_weeks.id))).scalars().all():
+        rep = await db.get(Representatives, w.representative_id)
+        out.append(await _week_out(db, w, rep, w.week_start))
+    return out
+
+
+class DecisionRequest(BaseModel):
+    note: Optional[str] = Field(None, max_length=500)
+
+
+async def _decide(db: AsyncSession, user: UserResponse, week_id: int, status: str, note: Optional[str]) -> dict:
+    role = await require_view_any(db, user, (PAGE,))
+    if role not in ("manager", "admin", None):
+        raise HTTPException(status_code=403, detail="الاعتماد للمدير")
+    w = await db.get(Cycle_weeks, week_id)
+    if w is None:
+        raise HTTPException(status_code=404, detail="الخطة غير موجودة")
+    if role == "manager":
+        team = await _team_ids(db, user)
+        if team is not None and w.representative_id not in team:
+            raise HTTPException(status_code=403, detail="هذا المندوب ليس من فريقك")
+    if w.status != "submitted":
+        raise HTTPException(status_code=409, detail="الخطة ليست بانتظار الاعتماد")
+    w.status, w.decided_by, w.decided_at = status, user.id, _now()
+    w.manager_note = (note or "").strip() or None
+    await db.commit()
+    rep = await db.get(Representatives, w.representative_id)
+    return await _week_out(db, w, rep, w.week_start)
+
+
+@router.post("/weeks/{week_id}/approve")
+async def approve_week(week_id: int, data: DecisionRequest, db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
+    return await _decide(db, current_user, week_id, "approved", data.note)
+
+
+@router.post("/weeks/{week_id}/reject")
+async def reject_week(week_id: int, data: DecisionRequest, db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
+    if not (data.note or "").strip():
+        raise HTTPException(status_code=422, detail="اكتب سبب الإرجاع للمندوب")
+    return await _decide(db, current_user, week_id, "rejected", data.note)
+
+
+@router.get("/reps")
+async def cycle_reps(db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
+    """The reps whose plans this user may open (a manager's team, everyone for other roles)."""
+    role = await require_view_any(db, current_user, (PAGE,))
+    q = select(Representatives.id, Representatives.name).where(Representatives.role == "rep")
+    if role == "rep":
+        q = q.where(Representatives.user_id == current_user.id)
+    elif role == "manager":
+        team = await _team_ids(db, current_user)
+        if team is not None:
+            q = q.where(Representatives.id.in_(team or [-1]))
+    return [{"representative_id": i, "name": n} for i, n in (await db.execute(q.order_by(Representatives.name))).all()]

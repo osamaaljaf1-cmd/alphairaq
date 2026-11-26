@@ -1,0 +1,195 @@
+"""Cycle Plan measures: what a territory (an area of the rep, with its sub-areas) needs this cycle.
+
+- coverage: the rep's accounts there, how many he visited this month, how many are left;
+- required visits: each account's monthly frequency by tier (A 3, B 2, C 1 by default);
+- overdue priority: A/B accounts whose last visit by the rep is older than 30 / frequency days;
+- collections: open collection appointments due by the day, and invoices past the credit period;
+- reorder: pharmacies that order regularly and have gone 20% past their usual interval;
+- weakest product: the item whose sales in the territory fell most, last 30 days vs the 30 before.
+
+Visits are the rep's own pharmacy / doctor visit logs (activity_logs). Sales follow the app's rule."""
+from datetime import date, datetime, timedelta, timezone
+from typing import Dict, Iterable, List, Optional
+
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from models.activity_logs import Activity_logs
+from models.cycle import Cycle_settings
+from models.doctors import Doctors
+from models.order_items import Order_items
+from models.orders import Orders
+from models.pharmacies import Pharmacies
+from models.products import Products
+from services.coaching_brief import BAGHDAD, COUNTED_ORDER_STATUSES, _as_utc
+from services.customer_classification import classify, overdue_by_pharmacy, pharmacy_auto
+
+SETTINGS_DEFAULTS = {
+    "freq_A": 3.0, "freq_B": 2.0, "freq_C": 1.0,  # visits per month by tier
+    "credit_days": 60.0,  # an invoice older than this is due for collection
+    "morning_min": 5.0, "morning_max": 7.0,  # pharmacies / collections per morning
+    "evening_min": 6.0, "evening_max": 8.0,  # doctors per evening
+}
+REORDER_SLACK = 1.2
+REORDER_MIN_ORDERS = 3
+
+
+def day_start_utc(d: date) -> datetime:
+    return datetime(d.year, d.month, d.day, tzinfo=BAGHDAD).astimezone(timezone.utc)
+
+
+def local_day(value) -> Optional[date]:
+    v = _as_utc(value)
+    return v.astimezone(BAGHDAD).date() if v else None
+
+
+async def get_settings(db: AsyncSession) -> dict:
+    out = dict(SETTINGS_DEFAULTS)
+    for key, value in (await db.execute(select(Cycle_settings.key, Cycle_settings.value))).all():
+        if key in out and value is not None:
+            out[key] = float(value)
+    return out
+
+
+async def territory_accounts(db: AsyncSession, area_ids: Iterable[int]) -> tuple[list, list]:
+    """(pharmacies, doctors) lying in these areas: [(id, name, area_id)]."""
+    ids = list(area_ids) or [-1]
+    ph = (await db.execute(select(Pharmacies.id, Pharmacies.name, Pharmacies.area_id).where(Pharmacies.area_id.in_(ids)))).all()
+    dr = (await db.execute(select(Doctors.id, Doctors.name, Doctors.area_id).where(Doctors.area_id.in_(ids)))).all()
+    return [tuple(r) for r in ph], [tuple(r) for r in dr]
+
+
+async def rep_visits(db: AsyncSession, rep_user_id: str, since: date) -> tuple[dict, dict]:
+    """Per account (kind, id): visits since ``since`` and the day of the last visit ever."""
+    counts: Dict[tuple, int] = {}
+    last: Dict[tuple, date] = {}
+    for typ, pid, did, ts in (await db.execute(
+        select(Activity_logs.type, Activity_logs.pharmacy_id, Activity_logs.doctor_id, Activity_logs.timestamp).where(
+            Activity_logs.user_id == rep_user_id, Activity_logs.type.in_(("pharmacy_visit", "doctor_visit")))
+    )).all():
+        key = ("pharmacy", pid) if typ == "pharmacy_visit" else ("doctor", did)
+        if key[1] is None:
+            continue
+        d = local_day(ts)
+        if d is None:
+            continue
+        if d >= since:
+            counts[key] = counts.get(key, 0) + 1
+        if key not in last or d > last[key]:
+            last[key] = d
+    return counts, last
+
+
+async def open_appointments(db: AsyncSession, pharmacy_ids: List[int]) -> List[dict]:
+    """Open collection appointments of these pharmacies (the Collections page's rules)."""
+    from routers.collections import _resolve_appointments
+
+    if not pharmacy_ids:
+        return []
+    logs = (await db.execute(select(Activity_logs).where(
+        Activity_logs.type == "pharmacy_visit", Activity_logs.collection_date.isnot(None),
+        Activity_logs.pharmacy_id.in_(pharmacy_ids)))).scalars().all()
+    return [{"pharmacy_id": r["log"].pharmacy_id, "pharmacy_name": r["log"].pharmacy_name,
+             "date": r["log"].collection_date, "number": r["number"]} for r in await _resolve_appointments(db, list(logs))]
+
+
+async def reorder_due(db: AsyncSession, pharmacy_ids: List[int], today: date) -> List[dict]:
+    """Regular buyers gone 20% past their usual interval between orders (last 180 days)."""
+    if not pharmacy_ids:
+        return []
+    printed_day = func.coalesce(Orders.printed_at, Orders.created_at)
+    days: Dict[int, set] = {}
+    for pid, at in (await db.execute(select(Orders.pharmacy_id, printed_day).where(
+        Orders.pharmacy_id.in_(pharmacy_ids), Orders.status.in_(COUNTED_ORDER_STATUSES),
+        printed_day >= day_start_utc(today - timedelta(days=180))))).all():
+        d = local_day(at)
+        if d:
+            days.setdefault(pid, set()).add(d)
+    out = []
+    for pid, ds in days.items():
+        ds = sorted(ds)
+        if len(ds) < REORDER_MIN_ORDERS:
+            continue
+        interval = sum((b - a).days for a, b in zip(ds, ds[1:])) / (len(ds) - 1)
+        since = (today - ds[-1]).days
+        if interval > 0 and since > interval * REORDER_SLACK:
+            out.append({"pharmacy_id": pid, "days_since": since, "usual_interval": round(interval, 1), "last_order": ds[-1].isoformat()})
+    return sorted(out, key=lambda r: -(r["days_since"] / r["usual_interval"]))
+
+
+async def weakest_product(db: AsyncSession, pharmacy_ids: List[int], today: date) -> Optional[dict]:
+    if not pharmacy_ids:
+        return None
+    printed_day = func.coalesce(Orders.printed_at, Orders.created_at)
+    cut, start = day_start_utc(today - timedelta(days=29)), day_start_utc(today - timedelta(days=59))
+    now: Dict[int, float] = {}
+    prev: Dict[int, float] = {}
+    for pid, qty, at in (await db.execute(
+        select(Order_items.product_id, Order_items.quantity, printed_day).join(Orders, Orders.id == Order_items.order_id).where(
+            Orders.pharmacy_id.in_(pharmacy_ids), Orders.status.in_(COUNTED_ORDER_STATUSES), printed_day >= start)
+    )).all():
+        at = _as_utc(at)
+        bucket = now if at >= cut else prev
+        bucket[pid] = bucket.get(pid, 0.0) + float(qty or 0)
+    candidates = [(p, now.get(p, 0.0), q) for p, q in prev.items() if q > 0]
+    if not candidates:
+        return None
+    pid, n, p = min(candidates, key=lambda c: (c[1] / c[2], -c[2]))
+    name = (await db.execute(select(Products.name).where(Products.id == pid))).scalar()
+    return {"product_id": pid, "name": name, "now_qty": n, "prev_qty": p, "change_pct": round((n - p) / p * 100, 1)}
+
+
+def required_per_month(settings: dict, tier: str) -> int:
+    return int(settings.get(f"freq_{tier}", 1))
+
+
+async def territory_card(db: AsyncSession, rep_user_id: str, area_ids: List[int], day: date, settings: dict,
+                         auto: Optional[dict] = None) -> dict:
+    today = datetime.now(timezone.utc).astimezone(BAGHDAD).date()
+    credit = int(settings["credit_days"])
+    pharmacies, doctors = await territory_accounts(db, area_ids)
+    auto = auto if auto is not None else await pharmacy_auto(db, today, credit)
+    pcls = await classify(db, "pharmacy", [p[0] for p in pharmacies], today, credit, auto)
+    dcls = await classify(db, "doctor", [d[0] for d in doctors], today, credit)
+    month_start = day.replace(day=1)
+    counts, last = await rep_visits(db, rep_user_id, month_start)
+
+    accounts = ([("pharmacy", pid, name, pcls[pid]) for pid, name, _ in pharmacies]
+                + [("doctor", did, name, dcls[did]) for did, name, _ in doctors])
+    visited = sum(1 for kind, cid, _, _ in accounts if counts.get((kind, cid)))
+    required = sum(required_per_month(settings, c["tier"]) for *_, c in accounts)
+    done = sum(counts.get((kind, cid), 0) for kind, cid, _, _ in accounts)
+
+    overdue_priority = []
+    for kind, cid, name, c in accounts:
+        if c["tier"] not in ("A", "B"):
+            continue
+        gap = 30 / max(required_per_month(settings, c["tier"]), 1)
+        lv = last.get((kind, cid))
+        if lv is None or (day - lv).days > gap:
+            overdue_priority.append({"kind": kind, "id": cid, "name": name, "code": c["code"], "tier": c["tier"],
+                                     "loyalty": c["loyalty"], "last_visit": lv.isoformat() if lv else None})
+    overdue_priority.sort(key=lambda a: (a["tier"], a["loyalty"] != "AR", a["last_visit"] or ""))
+
+    pids = [p[0] for p in pharmacies]
+    names = {p[0]: p[1] for p in pharmacies}
+    appts = [a for a in await open_appointments(db, pids) if a["date"] <= day]
+    overdue = await overdue_by_pharmacy(db, today, credit)
+    in_area_overdue = {pid: amt for pid, amt in overdue.items() if pid in names}
+    reorder = [dict(r, name=names.get(r["pharmacy_id"]), code=pcls[r["pharmacy_id"]]["code"]) for r in await reorder_due(db, pids, today)]
+    return {
+        "coverage": {"accounts": len(accounts), "visited": visited, "remaining": len(accounts) - visited,
+                     "required_visits": required, "done_visits": done},
+        "overdue_priority": overdue_priority,
+        "collections": {
+            "appointments": [{"pharmacy_id": a["pharmacy_id"], "name": names.get(a["pharmacy_id"]) or a["pharmacy_name"],
+                              "date": a["date"].isoformat(), "number": a["number"],
+                              "amount": round(overdue.get(a["pharmacy_id"], 0.0), 2)} for a in appts],
+            "overdue_invoices": len(in_area_overdue), "overdue_amount": round(sum(in_area_overdue.values()), 2),
+            "overdue_list": sorted(({"pharmacy_id": p, "name": names[p], "amount": round(a, 2), "code": pcls[p]["code"]}
+                                    for p, a in in_area_overdue.items()), key=lambda x: -x["amount"]),
+        },
+        "reorder": reorder,
+        "weakest_product": await weakest_product(db, pids, today),
+    }
+
