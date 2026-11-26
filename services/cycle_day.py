@@ -8,12 +8,15 @@ Suggestions for a day in an area (``candidates``), most urgent first:
 4. overdue - other A/B customers overdue a visit;
 5. cycle - customers still short of their visits this month.
 
-Auto-Fill takes them in that order up to the day's capacity (sales: one list for the day; medical:
-evening clinics first, then the morning). Collection appointments are always taken.
+Auto-Fill takes them in that order up to the day's capacity. A sales rep's day holds his daily
+visits (set in his profile, 15-25, else the admin default) as main calls plus a reserve (backup_pct,
+25 -> 5) for calls that fall through; an area short of that is completed from another area. A
+medical rep's day: evening clinics first, then the morning. Collection appointments are always taken.
 
 A call is done when the rep logged a visit to that customer that day (pharmacy / doctor visit), or
 - a collection call - a payment from it. A visit to a customer outside the plan is unplanned, as is
-a call added after the day started. Adherence = planned calls done / planned calls."""
+a call added after the day started. Adherence = planned main calls done (a reserve call done
+stands in for a main one that was not) / planned main calls."""
 from datetime import date, datetime, timezone
 from typing import Dict, Iterable, List, Optional
 
@@ -21,7 +24,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from models.activity_logs import Activity_logs
-from models.cycle import Cycle_day_items, Cycle_days
+from models.cycle import Cycle_day_items, Cycle_days, Rep_daily_targets
 from models.debts import Debts
 from models.payments import Payments
 from models.pharmacies import Pharmacies
@@ -38,9 +41,20 @@ def shifts_for(kind: str) -> tuple:
     return ("day",) if kind == "sales" else ("morning", "evening")
 
 
-def capacity(settings: dict, kind: str) -> Dict[str, dict]:
+async def daily_target(db: AsyncSession, rep_id: int, settings: dict) -> int:
+    """The calls of a sales rep's day: his profile's number, else the admin default."""
+    own = (await db.execute(select(Rep_daily_targets.daily_visits).where(Rep_daily_targets.representative_id == rep_id))).scalar()
+    return int(own or settings["daily_visits"])
+
+
+def backup_count(settings: dict, target: int) -> int:
+    return int(round(target * settings["backup_pct"] / 100))
+
+
+def capacity(settings: dict, kind: str, target: Optional[int] = None) -> Dict[str, dict]:
     if kind == "sales":
-        return {"day": {"min": int(settings["sales_min"]), "max": int(settings["sales_max"])}}
+        t = target or int(settings["daily_visits"])
+        return {"day": {"min": t, "max": t}}
     return {s: {"min": int(settings[f"{s}_min"]), "max": int(settings[f"{s}_max"])} for s in ("morning", "evening")}
 
 
@@ -172,14 +186,16 @@ def item_state(item: Cycle_day_items, day: date, visits: dict, paid: dict, keys:
 
 
 def adherence(items: List[dict]) -> dict:
-    planned = [i for i in items if i["planned"]]
+    planned = [i for i in items if i["planned"] and not i.get("backup")]
     done = sum(1 for i in planned if i["status"] == "done")
+    backup_done = sum(1 for i in items if i["planned"] and i.get("backup") and i["status"] == "done")
+    kept = min(len(planned), done + backup_done)
     return {
-        "planned": len(planned), "planned_done": done,
+        "planned": len(planned), "planned_done": done, "backup_done": backup_done,
         "skipped": sum(1 for i in planned if i["status"] == "skipped"),
         "postponed": sum(1 for i in planned if i["status"] == "postponed"),
         "unplanned": sum(1 for i in items if not i["planned"]),
-        "adherence_pct": round(done / len(planned) * 100, 1) if planned else None,
+        "adherence_pct": round(kept / len(planned) * 100, 1) if planned else None,
     }
 
 
@@ -195,5 +211,5 @@ async def month_adherence(db: AsyncSession, rep_id: int, rep_user_id: str, first
     rows = []
     for i in items:
         st = item_state(i, date.fromisoformat(i.plan_date), visits, paid, keys)
-        rows.append({"planned": i.planned, "status": "done" if st["done"] else i.status})
+        rows.append({"planned": i.planned, "backup": bool(i.backup), "status": "done" if st["done"] else i.status})
     return adherence(rows)

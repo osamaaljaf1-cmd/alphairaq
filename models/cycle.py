@@ -84,12 +84,25 @@ class Cycle_day_items(Base):
     appointment_date = Column(String, nullable=True)
     need_by = Column(String, nullable=True)
     planned = Column(Boolean, nullable=False, default=True)  # False = added after the day started
+    backup = Column(Boolean, nullable=False, default=False)  # a reserve call (احتياط), if a main one falls through
     status = Column(String, nullable=False, default="open")  # open | skipped | postponed
     postponed_to = Column(String, nullable=True)
     note = Column(String, nullable=True)
     sort_order = Column(Integer, nullable=False, default=0)
     added_by = Column(String, nullable=True)
     added_at = Column(DateTime(timezone=True), nullable=True)
+
+
+class Rep_daily_targets(Base):
+    """How many calls a rep's day should hold (the model day report), set in the rep's profile.
+    Without a row the admin's default (cycle settings daily_visits) applies."""
+    __tablename__ = "rep_daily_targets"
+    __table_args__ = {"extend_existing": True}
+
+    representative_id = Column(Integer, primary_key=True)
+    daily_visits = Column(Integer, nullable=False)
+    set_by = Column(String, nullable=True)
+    set_at = Column(DateTime(timezone=True), nullable=True)
 
 
 class Customer_types(Base):
@@ -130,6 +143,7 @@ TIERS = ("A", "B", "C")
 LOYALTY = ("CH", "LY", "SW", "AR", "TR")
 LOYALTY_LEVEL = {"CH": "L1", "LY": "L2", "SW": "L3", "AR": "L4", "TR": "L5"}
 CUSTOMER_TYPES = ("pharmacy", "warehouse", "pos")
+DAILY_VISITS_RANGE = (15, 25)
 REP_ROLES = ("rep", "sales", "scientific")  # rep / sales rep = sales plan, scientific = medical rep (doctors)
 
 

@@ -32,7 +32,8 @@ from services.customer_classification import classify, overdue_by_pharmacy, phar
 SETTINGS_DEFAULTS = {
     "freq_A": 3.0, "freq_B": 2.0, "freq_C": 1.0,  # visits per month by tier
     "credit_days": 60.0,  # an invoice older than this is due for collection
-    "sales_min": 8.0, "sales_max": 12.0,  # pharmacies / collections in a sales rep's day
+    "daily_visits": 20.0,  # a sales rep's calls per day when his profile sets none (15-25)
+    "backup_pct": 20.0,  # Auto-Fill adds this share of reserve calls on top (25 -> 5)
     "morning_min": 3.0, "morning_max": 5.0,  # doctors in a medical rep's morning (hospitals, morning clinics)
     "evening_min": 6.0, "evening_max": 8.0,  # doctors in a medical rep's evening (clinics)
 }

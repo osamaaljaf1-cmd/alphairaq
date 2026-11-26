@@ -24,7 +24,7 @@ from routers.cycle_plan import _area_ids_of, _day, _my_rep, _now, _target_rep, _
 from schemas.auth import UserResponse
 from services.customer_classification import classify
 from services.cycle_day import (
-    adherence, candidates, capacity, day_started, debt_names, fieldwork, item_state, pharmacy_keys, shifts_for,
+    adherence, backup_count, candidates, capacity, daily_target, day_started, debt_names, fieldwork, item_state, pharmacy_keys, shifts_for,
 )
 from services.cycle_plan import bought_since, doctor_links, get_settings
 
@@ -100,7 +100,7 @@ async def _day_out(db: AsyncSession, user: UserResponse, rep: Representatives, d
             "tags": [t for t in (i.tags or "").split(",") if t], "code": i.code, "amount": i.amount,
             "appointment_date": i.appointment_date, "need_by": i.need_by, "planned": bool(i.planned),
             "status": "done" if st["done"] else i.status, "postponed_to": i.postponed_to, "note": i.note,
-            "visited_at": st["visited_at"], "log_id": st["log_id"], "collected": st["collected"],
+            "visited_at": st["visited_at"], "log_id": st["log_id"], "collected": st["collected"], "backup": bool(i.backup),
         })
     unplanned_visits = []
     for k, cid, v in extra:
@@ -108,9 +108,10 @@ async def _day_out(db: AsyncSession, user: UserResponse, rep: Representatives, d
         unplanned_visits.append({**base(k, cid), "id": None, "shift": "evening" if k == "doctor" else "day", "reason": "unplanned",
                                  "tags": [], "code": None, "amount": None, "planned": False, "status": "done",
                                  "visited_at": v["at"], "log_id": v["log_id"], "collected": round(collected, 2)})
-    cap = capacity(settings, kind)
+    target = await daily_target(db, rep.id, settings) if kind == "sales" else None
+    cap = capacity(settings, kind, target)
     for s, c in cap.items():
-        c["count"] = sum(1 for r in rows if r["shift"] == s and r["status"] not in ("postponed", "skipped"))
+        c["count"] = sum(1 for r in rows if r["shift"] == s and not r.get("backup") and r["status"] not in ("postponed", "skipped"))
         c["load"] = "over" if c["count"] > c["max"] else "under" if c["count"] < c["min"] else "ok"
     me = (await db.execute(select(Representatives.id).where(Representatives.user_id == user.id))).scalar()
     return {
@@ -119,6 +120,8 @@ async def _day_out(db: AsyncSession, user: UserResponse, rep: Representatives, d
         "started_at": started, "week_day": await _week_day(db, rep.id, d),
         "items": rows, "unplanned_visits": unplanned_visits,
         "stats": adherence(rows + unplanned_visits), "capacity": cap,
+        "daily_target": target, "backup_target": backup_count(settings, target) if target else 0,
+        "backup_count": sum(1 for r in rows if r["backup"] and r["status"] not in ("postponed", "skipped")),
         "collect_total": round(sum(r["amount"] or 0 for r in rows if r["reason"] == "collection" and r["status"] != "postponed"), 2),
     }
 
@@ -145,12 +148,13 @@ async def _snapshot(db: AsyncSession, rep: Representatives, d: date, kind: str, 
     return {"reason": "manual", "tags": ["manual"], "code": cls["code"]}
 
 
-def _new_item(rep: Representatives, d: date, c: dict, shift: str, planned: bool, order: int, user: UserResponse, reason: Optional[str] = None) -> Cycle_day_items:
+def _new_item(rep: Representatives, d: date, c: dict, shift: str, planned: bool, order: int, user: UserResponse,
+              reason: Optional[str] = None, backup: bool = False) -> Cycle_day_items:
     tags = list(c.get("tags") or [])
     return Cycle_day_items(
         representative_id=rep.id, plan_date=d.isoformat(), kind=c["kind"], customer_id=c["id"], shift=shift,
         reason=reason or c["reason"], tags=",".join(tags) or None, code=c.get("code"), amount=c.get("amount"),
-        appointment_date=c.get("appointment_date"), need_by=c.get("need_by"), planned=planned, status="open",
+        appointment_date=c.get("appointment_date"), need_by=c.get("need_by"), planned=planned, backup=backup, status="open",
         sort_order=order, added_by=user.id, added_at=_now(),
     )
 
@@ -202,7 +206,9 @@ class AutoFillRequest(BaseModel):
 @router.post("/{plan_date}/autofill")
 async def autofill_day(plan_date: str, data: AutoFillRequest, db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
     """Fill the day from the suggestions, most urgent first, up to the day's capacity. Calls already
-    in the plan stay; collection appointments are always added."""
+    in the plan stay; collection appointments are always added. A sales day takes the rep's daily
+    visits as main calls, then the reserve; if the area runs out first, ``short`` says how many main
+    calls are missing (another area can complete the day)."""
     rep = await _my_rep(db, current_user)
     d = _editable_day(plan_date)
     area_id = data.area_id or ((await _week_day(db, rep.id, d)) or {}).get("area_id")
@@ -213,30 +219,41 @@ async def autofill_day(plan_date: str, data: AutoFillRequest, db: AsyncSession =
     kind = plan_kind(rep.role)
     items = await _items(db, rep.id, d)
     taken = {(i.kind, i.customer_id) for i in items}
-    cap = capacity(settings, kind)
-    count = {s: sum(1 for i in items if i.shift == s and i.status == "open") for s in cap}
+    target = await daily_target(db, rep.id, settings) if kind == "sales" else None
+    cap = capacity(settings, kind, target)
+    count = {s: sum(1 for i in items if i.shift == s and i.status == "open" and not i.backup) for s in cap}
+    reserve_left = (backup_count(settings, target) - sum(1 for i in items if i.backup and i.status == "open")) if target else 0
     planned = (await day_started(db, rep.id, rep.user_id, d)) is None
     order = max([i.sort_order for i in items] or [0]) + 1
-    added = 0
+    added = added_backup = 0
     for c in await candidates(db, rep.user_id, area_ids, d, settings, kind):
         if (c["kind"], c["id"]) in taken:
             continue
+        backup = False
         if kind == "sales":
             must = c["reason"] == "collection" and c.get("appointment_date")
             if count["day"] >= cap["day"]["max"] and not must:
-                continue
+                if reserve_left <= 0:
+                    continue
+                backup = True
+                reserve_left -= 1
             shift = "day"
         else:
             shift = next((s for s in ("evening", "morning") if count[s] < cap[s]["max"]), None)
             if shift is None:
                 break
-        db.add(_new_item(rep, d, c, shift, planned, order, current_user))
-        count[shift] += 1
+        db.add(_new_item(rep, d, c, shift, planned, order, current_user, backup=backup))
+        if backup:
+            added_backup += 1
+        else:
+            count[shift] += 1
+            added += 1
         order += 1
-        added += 1
     await db.commit()
     out = await _day_out(db, current_user, rep, d)
-    out["added"] = added
+    out["added"], out["added_backup"] = added, added_backup
+    out["short"] = max(0, target - count["day"]) if target else 0
+    out["area_name"] = (await db.execute(select(Areas.name).where(Areas.id == area_id))).scalar()
     return out
 
 
@@ -280,6 +297,7 @@ class ItemUpdate(BaseModel):
     postpone_to: Optional[str] = None
     shift: Optional[str] = None
     note: Optional[str] = Field(None, max_length=300)
+    backup: Optional[bool] = None  # False moves a reserve call into the main plan
 
 
 async def _my_item(db: AsyncSession, user: UserResponse, item_id: int) -> tuple[Representatives, Cycle_day_items]:
@@ -302,6 +320,8 @@ async def update_item(item_id: int, data: ItemUpdate, db: AsyncSession = Depends
         item.shift = data.shift
     if data.note is not None:
         item.note = data.note.strip() or None
+    if data.backup is not None:
+        item.backup = data.backup
     if data.status is not None:
         if data.status not in ("open", "skipped", "postponed"):
             raise HTTPException(status_code=422, detail="حالة غير معروفة")

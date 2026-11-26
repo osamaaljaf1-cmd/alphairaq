@@ -20,8 +20,8 @@ from core.database import get_db
 from dependencies.auth import get_current_user
 from models.areas import Areas
 from models.cycle import (
-    CUSTOMER_TYPES, LOYALTY, REP_ROLES, TIERS, Customer_classifications, Customer_types, Cycle_week_days, Cycle_weeks,
-    Doctor_pharmacy_links, plan_kind,
+    CUSTOMER_TYPES, DAILY_VISITS_RANGE, LOYALTY, REP_ROLES, TIERS, Customer_classifications, Customer_types, Cycle_week_days,
+    Cycle_weeks, Doctor_pharmacy_links, Rep_daily_targets, plan_kind,
 )
 from models.doctors import Doctors
 from models.pharmacies import Pharmacies
@@ -32,7 +32,8 @@ from services.access import require_view_any
 from services.area_scope import get_customer_scope
 from services.coaching_brief import BAGHDAD
 from services.customer_classification import classify, pharmacy_auto
-from services.cycle_day import month_adherence
+from services.cycle_day import daily_target, month_adherence
+from services.permission_check import has_permission
 from services.cycle_plan import customer_types, doctor_links, get_settings, territory_card
 
 logger = logging.getLogger(__name__)
@@ -209,6 +210,7 @@ async def cycle_overview(
                    "done_visits": tot("done_visits"), "collections_due": tot("collections_due"),
                    "overdue_amount": round(tot("overdue_amount"), 2)},
         "adherence": adh,  # the month's daily call plans: planned calls kept
+        "daily_target": await daily_target(db, rep.id, settings) if kind == "sales" else None,
         "settings": settings,
     }
 
@@ -467,3 +469,44 @@ async def remove_doctor_link(doctor_id: int, pharmacy_id: int, db: AsyncSession 
         await db.delete(row)
         await db.commit()
     return {"ok": True}
+
+
+# ---------------------------------------------------------------- daily visits per rep (his profile)
+
+@router.get("/rep-targets")
+async def get_rep_targets(db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
+    """Each rep's daily visits as set in his profile (missing = the default), and the default."""
+    await require_view_any(db, current_user, ("admin_users", PAGE))
+    settings = await get_settings(db)
+    rows = dict((await db.execute(select(Rep_daily_targets.representative_id, Rep_daily_targets.daily_visits))).all())
+    return {"default": int(settings["daily_visits"]), "range": list(DAILY_VISITS_RANGE), "targets": {str(k): v for k, v in rows.items()}}
+
+
+class RepTargetRequest(BaseModel):
+    daily_visits: Optional[int] = None  # None: back to the default
+
+
+@router.put("/rep-targets/{rep_id}")
+async def set_rep_target(rep_id: int, data: RepTargetRequest, db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
+    """Set from the rep's profile: by whoever may edit the team (admin_users), or his manager."""
+    role = await require_view_any(db, current_user, ("admin_users", PAGE))
+    if role not in (None, "admin") and not await has_permission(db, role, "admin_users", "edit"):
+        team = await _team_ids(db, current_user) if role == "manager" else []
+        if team is not None and rep_id not in team:
+            raise HTTPException(status_code=403, detail="عدد الزيارات يحدده المدير أو من يعدّل الفريق")
+    rep = await db.get(Representatives, rep_id)
+    if rep is None:
+        raise HTTPException(status_code=404, detail="المندوب غير موجود")
+    lo, hi = DAILY_VISITS_RANGE
+    if data.daily_visits is not None and not lo <= data.daily_visits <= hi:
+        raise HTTPException(status_code=422, detail=f"عدد الزيارات اليومي من {lo} إلى {hi}")
+    row = await db.get(Rep_daily_targets, rep_id)
+    if data.daily_visits is None:
+        if row is not None:
+            await db.delete(row)
+    elif row is None:
+        db.add(Rep_daily_targets(representative_id=rep_id, daily_visits=data.daily_visits, set_by=current_user.id, set_at=_now()))
+    else:
+        row.daily_visits, row.set_by, row.set_at = data.daily_visits, current_user.id, _now()
+    await db.commit()
+    return {"representative_id": rep_id, "daily_visits": data.daily_visits}
