@@ -5,7 +5,7 @@ from typing import List, Optional
 from datetime import datetime, date
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.database import get_db
@@ -133,6 +133,12 @@ class DoctorVisitRequest(BaseModel):
 
 
 # ---------- Pharmacy Visit Schema ----------
+class ShelfItem(BaseModel):
+    """One product of the shelf count (جرد الرف) taken during the visit."""
+    product_id: int
+    quantity: float = Field(..., ge=0)
+
+
 class PharmacyVisitRequest(BaseModel):
     """Schema for logging a pharmacy visit"""
     pharmacy_id: int
@@ -143,6 +149,7 @@ class PharmacyVisitRequest(BaseModel):
     lat: Optional[float] = None
     lng: Optional[float] = None
     collection_date: Optional[date] = None
+    shelf: Optional[List[ShelfItem]] = None  # the shelf count, when the rep took one
 
 
 # ---------- Routes ----------
@@ -200,6 +207,14 @@ async def log_pharmacy_visit(
     check)"""
     await require_permission(db, current_user, "pharmacy_visits", "add")
     logger.debug(f"Logging pharmacy visit: pharmacy_id={data.pharmacy_id}, user={current_user.id}")
+    if data.shelf:
+        from sqlalchemy import select as _select
+        from models.products import Products
+
+        ids = {i.product_id for i in data.shelf}
+        known = set((await db.execute(_select(Products.id).where(Products.id.in_(ids)))).scalars().all())
+        if ids - known:
+            raise HTTPException(status_code=422, detail="مادة غير معروفة في جرد الرف")
 
     service = Activity_logsService(db)
     try:
@@ -220,6 +235,19 @@ async def log_pharmacy_visit(
         result = await service.create(visit_data, user_id=str(current_user.id))
         if not result:
             raise HTTPException(status_code=400, detail="Failed to log pharmacy visit")
+        if data.shelf:
+            from models.shelf import Shelf_counts
+
+            last = {}
+            for item in data.shelf:  # the same product twice: the last figure wins
+                last[item.product_id] = item.quantity
+            for product_id, quantity in last.items():
+                db.add(Shelf_counts(
+                    pharmacy_id=data.pharmacy_id, product_id=product_id, quantity=quantity,
+                    counted_at=visit_data["timestamp"], activity_log_id=result.id,
+                    user_id=str(current_user.id), rep_id=data.rep_id,
+                ))
+            await db.commit()
 
         logger.info(f"Pharmacy visit logged successfully with id: {result.id}")
         return result

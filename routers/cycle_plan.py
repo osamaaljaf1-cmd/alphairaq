@@ -2,6 +2,9 @@
 (one area per day, sent to the manager for approval) with a territory card for each day, and the
 customer classification (Tier + Loyalty) the manager may override.
 
+Two plans by rep kind: a sales rep (rep / sales) plans pharmacies, warehouses and points of sale; a
+medical rep (scientific) plans doctors, with the pharmacies each doctor works with.
+
 A rep works on his own plan; a manager reads and approves his team's (rep_id); other roles with
 the page read anyone's. See services/cycle_plan.py and services/customer_classification.py."""
 import logging
@@ -16,7 +19,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from core.database import get_db
 from dependencies.auth import get_current_user
 from models.areas import Areas
-from models.cycle import LOYALTY, TIERS, Customer_classifications, Cycle_week_days, Cycle_weeks
+from models.cycle import (
+    CUSTOMER_TYPES, LOYALTY, REP_ROLES, TIERS, Customer_classifications, Customer_types, Cycle_week_days, Cycle_weeks,
+    Doctor_pharmacy_links, plan_kind,
+)
 from models.doctors import Doctors
 from models.pharmacies import Pharmacies
 from models.representatives import Representatives
@@ -26,7 +32,7 @@ from services.access import require_view_any
 from services.area_scope import get_customer_scope
 from services.coaching_brief import BAGHDAD
 from services.customer_classification import classify, pharmacy_auto
-from services.cycle_plan import get_settings, territory_card
+from services.cycle_plan import customer_types, doctor_links, get_settings, territory_card
 
 logger = logging.getLogger(__name__)
 
@@ -56,7 +62,7 @@ async def _target_rep(db: AsyncSession, user: UserResponse, rep_id: Optional[int
     """The rep whose plan is read: a rep's own; a manager's team member; anyone for other roles."""
     role = await require_view_any(db, user, (PAGE,))
     me = (await db.execute(select(Representatives).where(Representatives.user_id == user.id))).scalars().first()
-    if role == "rep":
+    if role in REP_ROLES:
         if not me or (rep_id is not None and rep_id != me.id):
             raise HTTPException(status_code=403, detail="هذه الخطة ليست لك")
         return me
@@ -92,7 +98,8 @@ async def get_classification(kind: str = Query("pharmacy"), db: AsyncSession = D
     rows = (await db.execute(q.order_by(model.name))).all()
     settings = await get_settings(db)
     cls = await classify(db, kind, [r[0] for r in rows], _today(), int(settings["credit_days"]))
-    return [dict(cls[i], name=name, kind=kind) for i, name in rows]
+    types = await customer_types(db, rows) if kind == "pharmacy" else {}
+    return [dict(cls[i], name=name, kind=kind, customer_type=types.get(i)) for i, name in rows]
 
 
 class ClassificationRequest(BaseModel):
@@ -178,20 +185,21 @@ async def cycle_overview(
     # an area of the rep lying inside another of his areas is counted with that one, not twice
     top = [g for g in groups if not any(h is not g and g["id"] in h["area_ids"] for h in groups)]
     areas = []
+    kind = plan_kind(rep.role)
     for g in top:
-        card = await territory_card(db, rep.user_id, g["area_ids"], day, settings, auto)
+        card = await territory_card(db, rep.user_id, g["area_ids"], day, settings, auto, kind)
         c = card["coverage"]
         areas.append({
             "area_id": g["id"], "name": g["name"], "accounts": c["accounts"], "visited": c["visited"],
             "required_visits": c["required_visits"], "done_visits": c["done_visits"],
             "coverage_pct": round(c["visited"] / c["accounts"] * 100, 1) if c["accounts"] else None,
             "overdue_priority": len(card["overdue_priority"]),
-            "collections_due": len(card["collections"]["appointments"]),
-            "overdue_amount": card["collections"]["overdue_amount"],
+            "collections_due": len(card["collections"]["appointments"]) if "collections" in card else 0,
+            "overdue_amount": card["collections"]["overdue_amount"] if "collections" in card else 0.0,
         })
     tot = lambda k: sum(a[k] for a in areas)  # noqa: E731
     return {
-        "rep_id": rep.id, "rep_name": rep.name, "month": f"{day.year}-{day.month:02d}",
+        "rep_id": rep.id, "rep_name": rep.name, "plan_kind": kind, "month": f"{day.year}-{day.month:02d}",
         "areas": areas,
         "plan_areas": [{"area_id": g["id"], "name": g["name"]} for g in groups],  # every area a day can go to
         "totals": {"accounts": tot("accounts"), "visited": tot("visited"), "required_visits": tot("required_visits"),
@@ -217,7 +225,7 @@ async def cycle_territory(
         raise HTTPException(status_code=403, detail="المنطقة ليست من مناطق المندوب")
     area_ids = groups[area_id]["area_ids"] if area_id in groups else [area_id]
     settings = await get_settings(db)
-    card = await territory_card(db, rep.user_id, area_ids, _day(date_), settings)
+    card = await territory_card(db, rep.user_id, area_ids, _day(date_), settings, kind=plan_kind(rep.role))
     name = (await db.execute(select(Areas.name).where(Areas.id == area_id))).scalar()
     return {"area_id": area_id, "area_name": name, "date": date_, **card}
 
@@ -267,7 +275,7 @@ class WeekDayRequest(BaseModel):
 async def _my_rep(db: AsyncSession, user: UserResponse) -> Representatives:
     role = await require_view_any(db, user, (PAGE,))
     me = (await db.execute(select(Representatives).where(Representatives.user_id == user.id))).scalars().first()
-    if role != "rep" or not me:
+    if role not in REP_ROLES or not me:
         raise HTTPException(status_code=403, detail="المندوب يضع خطته، والمدير يعتمدها")
     return me
 
@@ -373,11 +381,85 @@ async def reject_week(week_id: int, data: DecisionRequest, db: AsyncSession = De
 async def cycle_reps(db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
     """The reps whose plans this user may open (a manager's team, everyone for other roles)."""
     role = await require_view_any(db, current_user, (PAGE,))
-    q = select(Representatives.id, Representatives.name).where(Representatives.role == "rep")
-    if role == "rep":
+    q = select(Representatives.id, Representatives.name, Representatives.role).where(Representatives.role.in_(REP_ROLES))
+    if role in REP_ROLES:
         q = q.where(Representatives.user_id == current_user.id)
     elif role == "manager":
         team = await _team_ids(db, current_user)
         if team is not None:
             q = q.where(Representatives.id.in_(team or [-1]))
-    return [{"representative_id": i, "name": n} for i, n in (await db.execute(q.order_by(Representatives.name))).all()]
+    return [{"representative_id": i, "name": n, "plan_kind": plan_kind(r)} for i, n, r in (await db.execute(q.order_by(Representatives.name))).all()]
+
+
+# ---------------------------------------------------------------- customer types, doctor <-> pharmacy links
+
+class CustomerTypeRequest(BaseModel):
+    pharmacy_id: int
+    customer_type: str
+
+
+@router.put("/customer-type")
+async def set_customer_type(data: CustomerTypeRequest, db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
+    """A manager corrects a customer's type (pharmacy / warehouse / point of sale)."""
+    if data.customer_type not in CUSTOMER_TYPES:
+        raise HTTPException(status_code=422, detail="النوع: صيدلية أو مذخر أو نقطة بيع")
+    await _can_classify(db, current_user, "pharmacy", data.pharmacy_id)
+    row = await db.get(Customer_types, data.pharmacy_id)
+    if row is None:
+        db.add(Customer_types(pharmacy_id=data.pharmacy_id, customer_type=data.customer_type, set_by=current_user.id, set_at=_now()))
+    else:
+        row.customer_type, row.set_by, row.set_at = data.customer_type, current_user.id, _now()
+    await db.commit()
+    return {"pharmacy_id": data.pharmacy_id, "customer_type": data.customer_type}
+
+
+async def _can_link(db: AsyncSession, user: UserResponse, doctor_id: int) -> None:
+    """The medical rep of the doctor, or a manager / admin."""
+    role = await require_view_any(db, user, (PAGE,))
+    doctor = await db.get(Doctors, doctor_id)
+    if doctor is None:
+        raise HTTPException(status_code=404, detail="الطبيب غير موجود")
+    if role == "scientific":
+        me = (await db.execute(select(Representatives).where(Representatives.user_id == user.id))).scalars().first()
+        mine = me and (doctor.representative_id == me.id or doctor.area_id in
+                       {a for g in (await _rep_area_groups(db, me.id)) for a in g["area_ids"]})
+        if not mine:
+            raise HTTPException(status_code=403, detail="هذا الطبيب ليس من أطبائك")
+    elif role not in ("manager", "admin", None):
+        raise HTTPException(status_code=403, detail="ربط الطبيب بالصيدليات لمندوب الإعلام الطبي أو المدير")
+
+
+@router.get("/doctor-links/{doctor_id}")
+async def get_doctor_links(doctor_id: int, db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
+    await require_view_any(db, current_user, (PAGE,))
+    return (await doctor_links(db, [doctor_id])).get(doctor_id, [])
+
+
+class DoctorLinkRequest(BaseModel):
+    doctor_id: int
+    pharmacy_id: int
+
+
+@router.post("/doctor-links")
+async def add_doctor_link(data: DoctorLinkRequest, db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
+    await _can_link(db, current_user, data.doctor_id)
+    if await db.get(Pharmacies, data.pharmacy_id) is None:
+        raise HTTPException(status_code=422, detail="الصيدلية غير موجودة")
+    exists = (await db.execute(select(Doctor_pharmacy_links.id).where(
+        Doctor_pharmacy_links.doctor_id == data.doctor_id, Doctor_pharmacy_links.pharmacy_id == data.pharmacy_id))).first()
+    if exists:
+        raise HTTPException(status_code=409, detail="الصيدلية مربوطة بالطبيب مسبقاً")
+    db.add(Doctor_pharmacy_links(doctor_id=data.doctor_id, pharmacy_id=data.pharmacy_id, created_by=current_user.id, created_at=_now()))
+    await db.commit()
+    return (await doctor_links(db, [data.doctor_id])).get(data.doctor_id, [])
+
+
+@router.delete("/doctor-links/{doctor_id}/{pharmacy_id}")
+async def remove_doctor_link(doctor_id: int, pharmacy_id: int, db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
+    await _can_link(db, current_user, doctor_id)
+    row = (await db.execute(select(Doctor_pharmacy_links).where(
+        Doctor_pharmacy_links.doctor_id == doctor_id, Doctor_pharmacy_links.pharmacy_id == pharmacy_id))).scalars().first()
+    if row is not None:
+        await db.delete(row)
+        await db.commit()
+    return {"ok": True}

@@ -50,6 +50,31 @@ class Cycle_week_days(Base):
     note = Column(String, nullable=True)
 
 
+class Customer_types(Base):
+    """A manager's correction of a customer's type; otherwise it is read from the name's first word
+    (صيدلية -> pharmacy, مذخر -> warehouse, anything else -> point of sale)."""
+    __tablename__ = "customer_types"
+    __table_args__ = {"extend_existing": True}
+
+    pharmacy_id = Column(Integer, primary_key=True)
+    customer_type = Column(String, nullable=False)  # pharmacy | warehouse | pos
+    set_by = Column(String, nullable=True)
+    set_at = Column(DateTime(timezone=True), nullable=True)
+
+
+class Doctor_pharmacy_links(Base):
+    """Pharmacies a doctor works with (prescriptions go there), added by the medical rep or the
+    manager. Pharmacies of the doctor's agreements count as linked too, without a row here."""
+    __tablename__ = "doctor_pharmacy_links"
+    __table_args__ = (UniqueConstraint("doctor_id", "pharmacy_id", name="uq_doctor_pharmacy_link"), {"extend_existing": True})
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True, nullable=False)
+    doctor_id = Column(Integer, nullable=False, index=True)
+    pharmacy_id = Column(Integer, nullable=False, index=True)
+    created_by = Column(String, nullable=True)
+    created_at = Column(DateTime(timezone=True), nullable=True)
+
+
 class Cycle_settings(Base):
     """Admin-set numbers of the Cycle Plan (see services/cycle_plan.SETTINGS_DEFAULTS)."""
     __tablename__ = "cycle_settings"
@@ -62,3 +87,18 @@ class Cycle_settings(Base):
 TIERS = ("A", "B", "C")
 LOYALTY = ("CH", "LY", "SW", "AR", "TR")
 LOYALTY_LEVEL = {"CH": "L1", "LY": "L2", "SW": "L3", "AR": "L4", "TR": "L5"}
+CUSTOMER_TYPES = ("pharmacy", "warehouse", "pos")
+REP_ROLES = ("rep", "sales", "scientific")  # rep / sales rep = sales plan, scientific = medical rep (doctors)
+
+
+def plan_kind(rep_role: str) -> str:
+    return "medical" if rep_role == "scientific" else "sales"
+
+
+def type_from_name(name: str) -> str:
+    first = (name or "").strip().split(" ")[0] if name else ""
+    if first.startswith("صيدل"):
+        return "pharmacy"
+    if first.startswith("مذخر"):
+        return "warehouse"
+    return "pos"
