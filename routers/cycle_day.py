@@ -113,7 +113,9 @@ async def _day_out(db: AsyncSession, user: UserResponse, rep: Representatives, d
     target = await daily_target(db, rep.id, settings) if kind == "sales" else None
     cap = capacity(settings, kind, target)
     for s, c in cap.items():
-        c["count"] = sum(1 for r in rows if r["shift"] == s and not r.get("backup") and r["status"] not in ("postponed", "skipped"))
+        # a replacement stands in for the main call it replaced
+        c["count"] = sum(1 for r in rows if r["shift"] == s and (not r.get("backup") or r["reason"] == "replacement")
+                         and r["status"] not in ("postponed", "skipped"))
         c["load"] = "over" if c["count"] > c["max"] else "under" if c["count"] < c["min"] else "ok"
     me = (await db.execute(select(Representatives.id).where(Representatives.user_id == user.id))).scalar()
     return {
@@ -123,7 +125,7 @@ async def _day_out(db: AsyncSession, user: UserResponse, rep: Representatives, d
         "items": rows, "unplanned_visits": unplanned_visits,
         "stats": adherence(rows + unplanned_visits), "capacity": cap,
         "daily_target": target, "backup_target": backup_count(settings, target) if target else 0,
-        "backup_count": sum(1 for r in rows if r["backup"] and r["status"] not in ("postponed", "skipped")),
+        "backup_count": sum(1 for r in rows if r["backup"] and r["reason"] != "replacement" and r["status"] not in ("postponed", "skipped")),
         "collect_total": round(sum(r["amount"] or 0 for r in rows if r["reason"] == "collection" and r["status"] != "postponed"), 2),
     }
 
@@ -223,8 +225,8 @@ async def autofill_day(plan_date: str, data: AutoFillRequest, db: AsyncSession =
     taken = {(i.kind, i.customer_id) for i in items}
     target = await daily_target(db, rep.id, settings) if kind == "sales" else None
     cap = capacity(settings, kind, target)
-    count = {s: sum(1 for i in items if i.shift == s and i.status == "open" and not i.backup) for s in cap}
-    reserve_left = (backup_count(settings, target) - sum(1 for i in items if i.backup and i.status == "open")) if target else 0
+    count = {s: sum(1 for i in items if i.shift == s and i.status == "open" and (not i.backup or i.reason == "replacement")) for s in cap}
+    reserve_left = (backup_count(settings, target) - sum(1 for i in items if i.backup and i.reason != "replacement" and i.status == "open")) if target else 0
     planned = (await day_started(db, rep.id, rep.user_id, d)) is None
     order = max([i.sort_order for i in items] or [0]) + 1
     added = added_backup = 0
