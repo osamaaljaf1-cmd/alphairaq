@@ -2,6 +2,8 @@
 by hand or by Auto-Fill, ticked off by his visit logs and payments, with planned vs unplanned calls
 and the adherence. A sales rep's day is pharmacies and collections; a medical rep's is doctors, in
 a morning and an evening shift. The rep edits his own days (today and later); a manager reads.
+When a call falls through, the nearest customer of the same territory that still needs a visit can
+replace it (a reserve call, so the day's adherence keeps it).
 
 See services/cycle_day.py."""
 import logging
@@ -24,7 +26,7 @@ from routers.cycle_plan import _area_ids_of, _day, _my_rep, _now, _target_rep, _
 from schemas.auth import UserResponse
 from services.customer_classification import classify
 from services.cycle_day import (
-    adherence, backup_count, candidates, capacity, daily_target, day_started, debt_names, fieldwork, item_state, pharmacy_keys, shifts_for,
+    PRIORITY, adherence, backup_count, candidates, capacity, daily_target, day_started, distance_m, locations, debt_names, fieldwork, item_state, pharmacy_keys, shifts_for,
 )
 from services.cycle_plan import bought_since, doctor_links, get_settings
 
@@ -356,3 +358,90 @@ async def remove_item(item_id: int, db: AsyncSession = Depends(get_db), current_
     await db.commit()
     return await _day_out(db, current_user, rep, d)
 
+
+
+# ---------------------------------------------------------------- nearby backup (بديل ذكي)
+
+async def _territory_of(db: AsyncSession, rep: Representatives, area_id: Optional[int]) -> List[int]:
+    """The rep's territory a customer lies in (the widest of his areas holding it)."""
+    groups = list((await _area_ids_of(db, rep)).values())
+    holding = [g for g in groups if area_id in g["area_ids"]]
+    if not holding:
+        raise HTTPException(status_code=422, detail="الزبون خارج مناطقك")
+    return max(holding, key=lambda g: len(g["area_ids"]))["area_ids"]
+
+
+@router.get("/items/{item_id}/backups")
+async def item_backups(item_id: int, lat: Optional[float] = Query(None), lng: Optional[float] = Query(None),
+                       db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
+    """The nearest customers of the same territory that still need a visit, to replace this call:
+    measured from where the rep is (lat / lng) or else from the customer of the call. The day's
+    reserve calls come in too (marked), customers with no known place last."""
+    rep, item = await _my_item(db, current_user, item_id)
+    d = date.fromisoformat(item.plan_date)
+    model = Pharmacies if item.kind == "pharmacy" else Doctors
+    customer = await db.get(model, item.customer_id)
+    area_ids = await _territory_of(db, rep, customer.area_id if customer else None)
+    settings = await get_settings(db)
+    plan = {(i.kind, i.customer_id): i for i in await _items(db, rep.id, d)}
+    rows = []
+    for c in await candidates(db, rep.user_id, area_ids, d, settings, plan_kind(rep.role)):
+        if c["id"] == item.customer_id:
+            continue
+        mine = plan.get((c["kind"], c["id"]))
+        if mine is not None and not (mine.backup and mine.status == "open"):
+            continue  # already a main call of the day (or dropped from it)
+        rows.append(dict(c, backup_item_id=mine.id if mine is not None else None))
+    where = await locations(db, item.kind, [item.customer_id] + [r["id"] for r in rows])
+    origin = (lat, lng) if lat is not None and lng is not None else where.get(item.customer_id)
+    for r in rows:
+        r["distance_m"] = round(distance_m(origin, where[r["id"]])) if origin and r["id"] in where else None
+    rows.sort(key=lambda r: (r["distance_m"] is None, r["distance_m"] or 0, PRIORITY.get(r["reason"], 9)))
+    return {"origin": "gps" if lat is not None and lng is not None else ("customer" if origin else None), "items": rows[:8]}
+
+
+class ReplaceRequest(BaseModel):
+    kind: str
+    customer_id: int
+    note: Optional[str] = Field(None, max_length=300)
+
+
+@router.post("/items/{item_id}/replace")
+async def replace_item(item_id: int, data: ReplaceRequest, db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
+    """The call falls through (skipped, with why) and another customer takes its place as a reserve
+    call, so a visit there keeps the day's adherence. Sending it twice changes nothing."""
+    rep, item = await _my_item(db, current_user, item_id)
+    d = date.fromisoformat(item.plan_date)
+    if data.kind != item.kind:
+        raise HTTPException(status_code=422, detail="البديل من نفس النوع")
+    visits, paid = await fieldwork(db, rep.user_id, d, d)
+    if item_state(item, d, visits, paid, await pharmacy_keys(db, [item.customer_id] if item.kind == "pharmacy" else []))["done"]:
+        raise HTTPException(status_code=409, detail="الزيارة تمت، ما تحتاج بديل")
+    model = Pharmacies if data.kind == "pharmacy" else Doctors
+    sub = await db.get(model, data.customer_id)
+    if sub is None or data.customer_id == item.customer_id:
+        raise HTTPException(status_code=422, detail="اختر زبون ثاني")
+    allowed = {a for g in (await _area_ids_of(db, rep)).values() for a in g["area_ids"]}
+    if sub.area_id not in allowed and sub.representative_id != rep.id:
+        raise HTTPException(status_code=403, detail="الزبون ليس ضمن مناطقك")
+    old_name = (await _names(db, item.kind, [item.customer_id])).get(item.customer_id, (None,))[0]
+    existing = (await db.execute(select(Cycle_day_items).where(
+        Cycle_day_items.representative_id == rep.id, Cycle_day_items.plan_date == d.isoformat(),
+        Cycle_day_items.kind == data.kind, Cycle_day_items.customer_id == data.customer_id))).scalars().first()
+    note = f"بديل عن {old_name}" if old_name else "بديل"
+    if existing is None:
+        c = dict(await _snapshot(db, rep, d, data.kind, data.customer_id, sub.area_id), kind=data.kind, id=data.customer_id)
+        order = item.sort_order
+        new = _new_item(rep, d, c, item.shift, item.planned, order, current_user, reason="replacement", backup=True)
+        new.note = note
+        db.add(new)
+    elif existing.backup or existing.status != "open":
+        existing.backup, existing.status, existing.postponed_to = True, "open", None
+        existing.note = existing.note or note
+    else:
+        raise HTTPException(status_code=409, detail="هذا الزبون موجود بخطة اليوم")
+    item.status, item.postponed_to = "skipped", None
+    reason = (data.note or "").strip()
+    item.note = reason or item.note or (f"استُبدلت بـ {sub.name}")
+    await db.commit()
+    return await _day_out(db, current_user, rep, d)
