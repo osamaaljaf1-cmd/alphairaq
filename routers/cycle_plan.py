@@ -32,6 +32,7 @@ from services.access import require_view_any
 from services.area_scope import get_customer_scope
 from services.coaching_brief import BAGHDAD
 from services.customer_classification import classify, pharmacy_auto
+from services.cycle_day import month_adherence
 from services.cycle_plan import customer_types, doctor_links, get_settings, territory_card
 
 logger = logging.getLogger(__name__)
@@ -198,6 +199,8 @@ async def cycle_overview(
             "overdue_amount": card["collections"]["overdue_amount"] if "collections" in card else 0.0,
         })
     tot = lambda k: sum(a[k] for a in areas)  # noqa: E731
+    first = day.replace(day=1)
+    adh = await month_adherence(db, rep.id, rep.user_id, first, min(day, today)) if first <= today else None
     return {
         "rep_id": rep.id, "rep_name": rep.name, "plan_kind": kind, "month": f"{day.year}-{day.month:02d}",
         "areas": areas,
@@ -205,6 +208,7 @@ async def cycle_overview(
         "totals": {"accounts": tot("accounts"), "visited": tot("visited"), "required_visits": tot("required_visits"),
                    "done_visits": tot("done_visits"), "collections_due": tot("collections_due"),
                    "overdue_amount": round(tot("overdue_amount"), 2)},
+        "adherence": adh,  # the month's daily call plans: planned calls kept
         "settings": settings,
     }
 

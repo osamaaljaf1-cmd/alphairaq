@@ -1,0 +1,199 @@
+"""Daily Call Plan: the calls of a rep's day, what to suggest for it, and how much of it he kept.
+
+Suggestions for a day in an area (``candidates``), most urgent first:
+1. collection - a collection appointment due by the day, or invoices past the credit period;
+2. at_risk - A customers (pharmacy or doctor) that are At-Risk or Switchers and overdue a visit;
+3. reorder - pharmacies that need an order by the day (medical plan: doctors whose pharmacies need
+   one, or did not buy in 30 days: "linked");
+4. overdue - other A/B customers overdue a visit;
+5. cycle - customers still short of their visits this month.
+
+Auto-Fill takes them in that order up to the day's capacity (sales: one list for the day; medical:
+evening clinics first, then the morning). Collection appointments are always taken.
+
+A call is done when the rep logged a visit to that customer that day (pharmacy / doctor visit), or
+- a collection call - a payment from it. A visit to a customer outside the plan is unplanned, as is
+a call added after the day started. Adherence = planned calls done / planned calls."""
+from datetime import date, datetime, timezone
+from typing import Dict, Iterable, List, Optional
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from models.activity_logs import Activity_logs
+from models.cycle import Cycle_day_items, Cycle_days
+from models.debts import Debts
+from models.payments import Payments
+from models.pharmacies import Pharmacies
+from services.coaching_brief import BAGHDAD, _as_utc
+from services.customer_classification import classify, overdue_by_pharmacy, pharmacy_auto, pharmacy_name_keys
+from services.customer_names import normalize_name
+from services.cycle_plan import day_start_utc, local_day, required_per_month, reorder_due, rep_visits, territory_accounts, territory_card
+
+REASONS = ("collection", "at_risk", "reorder", "linked", "overdue", "cycle", "postponed", "manual")
+PRIORITY = {"collection": 1, "at_risk": 2, "reorder": 3, "linked": 3, "overdue": 4, "cycle": 5, "postponed": 2, "manual": 6}
+
+
+def shifts_for(kind: str) -> tuple:
+    return ("day",) if kind == "sales" else ("morning", "evening")
+
+
+def capacity(settings: dict, kind: str) -> Dict[str, dict]:
+    if kind == "sales":
+        return {"day": {"min": int(settings["sales_min"]), "max": int(settings["sales_max"])}}
+    return {s: {"min": int(settings[f"{s}_min"]), "max": int(settings[f"{s}_max"])} for s in ("morning", "evening")}
+
+
+def _add(out: Dict[tuple, dict], key: tuple, reason: str, **fields) -> None:
+    c = out.get(key)
+    if c is None:
+        out[key] = {"kind": key[0], "id": key[1], "reason": reason, "tags": [reason], **fields}
+        return
+    if reason not in c["tags"]:
+        c["tags"].append(reason)
+    if PRIORITY[reason] < PRIORITY[c["reason"]]:
+        c["reason"] = reason
+    for k, v in fields.items():
+        if v is not None and c.get(k) is None:
+            c[k] = v
+
+
+async def candidates(db: AsyncSession, rep_user_id: str, area_ids: List[int], day: date, settings: dict, kind: str) -> List[dict]:
+    """Every customer of the area, ranked for the day, with why (reason / tags) and what to do there."""
+    today = datetime.now(timezone.utc).astimezone(BAGHDAD).date()
+    credit = int(settings["credit_days"])
+    auto = await pharmacy_auto(db, today, credit)
+    card = await territory_card(db, rep_user_id, area_ids, day, settings, auto, kind)
+    pharmacies, doctors = await territory_accounts(db, area_ids)
+    counts, last = await rep_visits(db, rep_user_id, day.replace(day=1))
+    out: Dict[tuple, dict] = {}
+
+    if kind == "sales":
+        accounts = {p[0]: p[1] for p in pharmacies}
+        cls = await classify(db, "pharmacy", list(accounts), today, credit, auto)
+        remaining = await overdue_by_pharmacy(db, today, -1)  # everything still owed
+        col = card["collections"]
+        for a in col["appointments"]:
+            _add(out, ("pharmacy", a["pharmacy_id"]), "collection", appointment_date=a["date"],
+                 amount=round(remaining.get(a["pharmacy_id"], 0.0), 2) or None)
+        for d in col["overdue_list"]:
+            _add(out, ("pharmacy", d["pharmacy_id"]), "collection", amount=d["amount"])
+        for r in card["reorder"]:
+            _add(out, ("pharmacy", r["pharmacy_id"]), "reorder", need_by=r.get("need_by"))
+    else:
+        accounts = {d[0]: d[1] for d in doctors}
+        cls = await classify(db, "doctor", list(accounts), today, credit)
+        need = {r["pharmacy_id"] for r in await reorder_due(db, [p[0] for p in pharmacies], today, day)}
+        for d in card["doctors"]:
+            weak = [l for l in d["linked_pharmacies"] if l["pharmacy_id"] in need or not l.get("bought_30d")]
+            if weak:
+                _add(out, ("doctor", d["id"]), "linked", linked=[l["name"] for l in weak])
+
+    for a in card["overdue_priority"]:
+        reason = "at_risk" if a["tier"] == "A" and a["loyalty"] in ("AR", "SW") else "overdue"
+        _add(out, (a["kind"], a["id"]), reason)
+    akind = "pharmacy" if kind == "sales" else "doctor"
+    for cid in accounts:
+        if counts.get((akind, cid), 0) < required_per_month(settings, cls[cid]["tier"]):
+            _add(out, (akind, cid), "cycle")
+
+    ranked = []
+    for (k, cid), c in out.items():
+        if cid not in accounts:
+            continue
+        lv = last.get((k, cid))
+        ranked.append(dict(c, name=accounts[cid], code=cls[cid]["code"], tier=cls[cid]["tier"], loyalty=cls[cid]["loyalty"],
+                           last_visit=lv.isoformat() if lv else None, visits_month=counts.get((k, cid), 0)))
+    ranked.sort(key=lambda c: (PRIORITY[c["reason"]], c["tier"], c["loyalty"] != "AR", -(c.get("amount") or 0), c["last_visit"] or ""))
+    return ranked
+
+
+async def day_started(db: AsyncSession, rep_id: int, rep_user_id: str, day: date) -> Optional[datetime]:
+    """When the day started: the rep's start, else his first visit logged that day."""
+    row = (await db.execute(select(Cycle_days.started_at).where(
+        Cycle_days.representative_id == rep_id, Cycle_days.plan_date == day.isoformat()))).scalar()
+    if row:
+        return _as_utc(row)
+    first = (await db.execute(select(Activity_logs.timestamp).where(
+        Activity_logs.user_id == rep_user_id, Activity_logs.type.in_(("pharmacy_visit", "doctor_visit")),
+        Activity_logs.timestamp >= day_start_utc(day), Activity_logs.timestamp < day_start_utc(date.fromordinal(day.toordinal() + 1)),
+    ).order_by(Activity_logs.timestamp).limit(1))).scalar()
+    return _as_utc(first)
+
+
+async def fieldwork(db: AsyncSession, rep_user_id: str, first: date, last: date) -> tuple[dict, dict]:
+    """What the rep did between two days: visits {(day, kind, id): {at, log_id}} and payments
+    {(day, name key): amount}."""
+    start, end = day_start_utc(first), day_start_utc(date.fromordinal(last.toordinal() + 1))
+    visits: Dict[tuple, dict] = {}
+    for lid, typ, pid, did, ts in (await db.execute(
+        select(Activity_logs.id, Activity_logs.type, Activity_logs.pharmacy_id, Activity_logs.doctor_id, Activity_logs.timestamp).where(
+            Activity_logs.user_id == rep_user_id, Activity_logs.type.in_(("pharmacy_visit", "doctor_visit")),
+            Activity_logs.timestamp >= start, Activity_logs.timestamp < end).order_by(Activity_logs.timestamp)
+    )).all():
+        key = (local_day(ts), "pharmacy" if typ == "pharmacy_visit" else "doctor", pid if typ == "pharmacy_visit" else did)
+        if key[2] is not None and key not in visits:
+            visits[key] = {"at": _as_utc(ts), "log_id": lid}
+    paid: Dict[tuple, float] = {}
+    for name, amount, ts, status in (await db.execute(
+        select(Payments.customer_name, Payments.net_received, Payments.created_at, Payments.status).where(
+            Payments.user_id == rep_user_id, Payments.created_at >= start, Payments.created_at < end)
+    )).all():
+        if status == "canceled":
+            continue
+        key = (local_day(ts), normalize_name(name))
+        paid[key] = paid.get(key, 0.0) + float(amount or 0)
+    return visits, paid
+
+
+async def pharmacy_keys(db: AsyncSession, ids: Iterable[int]) -> Dict[int, list]:
+    return {pid: pharmacy_name_keys(name, area) for pid, name, area in (await db.execute(
+        select(Pharmacies.id, Pharmacies.name, Pharmacies.area).where(Pharmacies.id.in_(list(ids) or [-1])))).all()}
+
+
+async def debt_names(db: AsyncSession, keys: Dict[int, list]) -> Dict[int, str]:
+    """The name a pharmacy's open debts are saved under (debts link by name, see customer_names)."""
+    wanted = {k: pid for pid, ks in keys.items() for k in ks}
+    out: Dict[int, str] = {}
+    if not wanted:
+        return out
+    for (name,) in (await db.execute(select(Debts.customer_name).where(Debts.remaining_amount > 0.005).distinct())).all():
+        pid = wanted.get(normalize_name(name))
+        if pid is not None and pid not in out:
+            out[pid] = name
+    return out
+
+
+def item_state(item: Cycle_day_items, day: date, visits: dict, paid: dict, keys: Dict[int, list]) -> dict:
+    v = visits.get((day, item.kind, item.customer_id))
+    collected = sum(paid.get((day, k), 0.0) for k in keys.get(item.customer_id, [])) if item.kind == "pharmacy" else 0.0
+    done = v is not None or (item.reason == "collection" and collected > 0)
+    return {"done": done, "visited_at": v["at"] if v else None, "log_id": v["log_id"] if v else None, "collected": round(collected, 2)}
+
+
+def adherence(items: List[dict]) -> dict:
+    planned = [i for i in items if i["planned"]]
+    done = sum(1 for i in planned if i["status"] == "done")
+    return {
+        "planned": len(planned), "planned_done": done,
+        "skipped": sum(1 for i in planned if i["status"] == "skipped"),
+        "postponed": sum(1 for i in planned if i["status"] == "postponed"),
+        "unplanned": sum(1 for i in items if not i["planned"]),
+        "adherence_pct": round(done / len(planned) * 100, 1) if planned else None,
+    }
+
+
+async def month_adherence(db: AsyncSession, rep_id: int, rep_user_id: str, first: date, last: date) -> dict:
+    """Planned calls kept over [first, last] (each day's own plan)."""
+    items = (await db.execute(select(Cycle_day_items).where(
+        Cycle_day_items.representative_id == rep_id, Cycle_day_items.plan_date >= first.isoformat(),
+        Cycle_day_items.plan_date <= last.isoformat()))).scalars().all()
+    if not items:
+        return adherence([])
+    visits, paid = await fieldwork(db, rep_user_id, first, last)
+    keys = await pharmacy_keys(db, {i.customer_id for i in items if i.kind == "pharmacy"})
+    rows = []
+    for i in items:
+        st = item_state(i, date.fromisoformat(i.plan_date), visits, paid, keys)
+        rows.append({"planned": i.planned, "status": "done" if st["done"] else i.status})
+    return adherence(rows)

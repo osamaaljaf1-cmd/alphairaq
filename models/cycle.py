@@ -5,7 +5,7 @@ Customers are classified Tier (A/B/C, the monthly visit frequency) + Loyalty (CH
 The classification is computed from the data (services/customer_classification.py); a manager can
 override it, and that override lives here until he removes it."""
 from core.database import Base
-from sqlalchemy import Column, DateTime, Float, Integer, String, UniqueConstraint
+from sqlalchemy import Boolean, Column, DateTime, Float, Integer, String, UniqueConstraint
 
 
 class Customer_classifications(Base):
@@ -48,6 +48,48 @@ class Cycle_week_days(Base):
     plan_date = Column(String, nullable=False)  # YYYY-MM-DD
     area_id = Column(Integer, nullable=False)
     note = Column(String, nullable=True)
+
+
+class Cycle_days(Base):
+    """A rep's work day: when he started it. Calls added after the start are unplanned (زيارة طارئة).
+    A day he never started starts with his first visit logged that day."""
+    __tablename__ = "cycle_days"
+    __table_args__ = (UniqueConstraint("representative_id", "plan_date", name="uq_cycle_day"), {"extend_existing": True})
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True, nullable=False)
+    representative_id = Column(Integer, nullable=False, index=True)
+    plan_date = Column(String, nullable=False)  # YYYY-MM-DD
+    started_at = Column(DateTime(timezone=True), nullable=True)
+
+
+class Cycle_day_items(Base):
+    """One call of a rep's daily call plan: a pharmacy (sales plan) or a doctor (medical plan).
+
+    Done is not stored: it is read from the rep's visit logs / payments of that day. What the plan
+    said about the customer when it was added (why, how much to collect, its class) is kept here."""
+    __tablename__ = "cycle_day_items"
+    __table_args__ = (UniqueConstraint("representative_id", "plan_date", "kind", "customer_id", name="uq_cycle_day_item"),
+                      {"extend_existing": True})
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True, nullable=False)
+    representative_id = Column(Integer, nullable=False, index=True)
+    plan_date = Column(String, nullable=False, index=True)  # YYYY-MM-DD
+    kind = Column(String, nullable=False)  # pharmacy | doctor
+    customer_id = Column(Integer, nullable=False)
+    shift = Column(String, nullable=False, default="day")  # day (sales) | morning | evening (medical)
+    reason = Column(String, nullable=False, default="manual")  # see services/cycle_day.REASONS
+    tags = Column(String, nullable=True)  # comma separated: every reason that applied
+    code = Column(String, nullable=True)  # Tier-Loyalty when added
+    amount = Column(Float, nullable=True)  # to collect (IQD)
+    appointment_date = Column(String, nullable=True)
+    need_by = Column(String, nullable=True)
+    planned = Column(Boolean, nullable=False, default=True)  # False = added after the day started
+    status = Column(String, nullable=False, default="open")  # open | skipped | postponed
+    postponed_to = Column(String, nullable=True)
+    note = Column(String, nullable=True)
+    sort_order = Column(Integer, nullable=False, default=0)
+    added_by = Column(String, nullable=True)
+    added_at = Column(DateTime(timezone=True), nullable=True)
 
 
 class Customer_types(Base):

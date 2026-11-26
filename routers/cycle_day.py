@@ -1,0 +1,338 @@
+"""Daily Call Plan of the Cycle Plan (permission page "cycle_plan"): the calls of a rep's day, filled
+by hand or by Auto-Fill, ticked off by his visit logs and payments, with planned vs unplanned calls
+and the adherence. A sales rep's day is pharmacies and collections; a medical rep's is doctors, in
+a morning and an evening shift. The rep edits his own days (today and later); a manager reads.
+
+See services/cycle_day.py."""
+import logging
+from datetime import date, timedelta
+from typing import Dict, List, Optional
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel, Field
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from core.database import get_db
+from dependencies.auth import get_current_user
+from models.areas import Areas
+from models.cycle import Cycle_day_items, Cycle_days, Cycle_week_days, Cycle_weeks, plan_kind
+from models.doctors import Doctors
+from models.pharmacies import Pharmacies
+from models.representatives import Representatives
+from routers.cycle_plan import _area_ids_of, _day, _my_rep, _now, _target_rep, _today
+from schemas.auth import UserResponse
+from services.customer_classification import classify
+from services.cycle_day import (
+    adherence, candidates, capacity, day_started, debt_names, fieldwork, item_state, pharmacy_keys, shifts_for,
+)
+from services.cycle_plan import bought_since, doctor_links, get_settings
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter(prefix="/api/v1/cycle/day", tags=["cycle-plan"])
+
+MAX_POSTPONE_DAYS = 14
+
+
+async def _week_day(db: AsyncSession, rep_id: int, d: date) -> Optional[dict]:
+    """The area the rep's weekly plan gives this day, with the week's status."""
+    row = (await db.execute(
+        select(Cycle_week_days.area_id, Cycle_weeks.status, Areas.name)
+        .join(Cycle_weeks, Cycle_weeks.id == Cycle_week_days.week_id)
+        .join(Areas, Areas.id == Cycle_week_days.area_id, isouter=True)
+        .where(Cycle_weeks.representative_id == rep_id, Cycle_week_days.plan_date == d.isoformat())
+    )).first()
+    return {"area_id": row[0], "week_status": row[1], "area_name": row[2]} if row else None
+
+
+async def _area_scope(db: AsyncSession, rep: Representatives, area_id: int) -> List[int]:
+    groups = await _area_ids_of(db, rep)
+    if area_id not in {a for g in groups.values() for a in g["area_ids"]}:
+        raise HTTPException(status_code=422, detail="المنطقة ليست من مناطق المندوب")
+    return groups[area_id]["area_ids"] if area_id in groups else [area_id]
+
+
+async def _items(db: AsyncSession, rep_id: int, d: date) -> List[Cycle_day_items]:
+    return list((await db.execute(select(Cycle_day_items).where(
+        Cycle_day_items.representative_id == rep_id, Cycle_day_items.plan_date == d.isoformat()
+    ).order_by(Cycle_day_items.sort_order, Cycle_day_items.id))).scalars().all())
+
+
+async def _names(db: AsyncSession, kind: str, ids) -> Dict[int, tuple]:
+    """id -> (name, area_id, area_name)"""
+    model = Pharmacies if kind == "pharmacy" else Doctors
+    rows = (await db.execute(select(model.id, model.name, model.area_id, Areas.name).join(
+        Areas, Areas.id == model.area_id, isouter=True).where(model.id.in_(list(ids) or [-1])))).all()
+    return {i: (n, a, an) for i, n, a, an in rows}
+
+
+async def _day_out(db: AsyncSession, user: UserResponse, rep: Representatives, d: date) -> dict:
+    settings = await get_settings(db)
+    kind = plan_kind(rep.role)
+    items = await _items(db, rep.id, d)
+    started = await day_started(db, rep.id, rep.user_id, d)
+    visits, paid = await fieldwork(db, rep.user_id, d, d)
+    in_plan = {(i.kind, i.customer_id) for i in items}
+    extra = [(k, cid, v) for (day, k, cid), v in visits.items() if day == d and (k, cid) not in in_plan]
+    ph_ids = {i.customer_id for i in items if i.kind == "pharmacy"} | {cid for k, cid, _ in extra if k == "pharmacy"}
+    dr_ids = {i.customer_id for i in items if i.kind == "doctor"} | {cid for k, cid, _ in extra if k == "doctor"}
+    names = {"pharmacy": await _names(db, "pharmacy", ph_ids), "doctor": await _names(db, "doctor", dr_ids)}
+    keys = await pharmacy_keys(db, ph_ids)
+    debt_of = await debt_names(db, {p: keys.get(p, []) for p in ph_ids})
+    links = await doctor_links(db, list(dr_ids))
+    bought = await bought_since(db, {l["pharmacy_id"] for ls in links.values() for l in ls}, _today() - timedelta(days=30))
+
+    def base(k: str, cid: int) -> dict:
+        n = names[k].get(cid, (None, None, None))
+        out = {"kind": k, "customer_id": cid, "name": n[0], "area_id": n[1], "area_name": n[2]}
+        if k == "pharmacy":
+            out["debt_name"] = debt_of.get(cid)
+        else:
+            out["linked_pharmacies"] = [{"name": l["name"], "bought_30d": l["pharmacy_id"] in bought} for l in links.get(cid, [])]
+        return out
+
+    rows = []
+    for i in items:
+        st = item_state(i, d, visits, paid, keys)
+        rows.append({
+            **base(i.kind, i.customer_id), "id": i.id, "shift": i.shift, "reason": i.reason,
+            "tags": [t for t in (i.tags or "").split(",") if t], "code": i.code, "amount": i.amount,
+            "appointment_date": i.appointment_date, "need_by": i.need_by, "planned": bool(i.planned),
+            "status": "done" if st["done"] else i.status, "postponed_to": i.postponed_to, "note": i.note,
+            "visited_at": st["visited_at"], "log_id": st["log_id"], "collected": st["collected"],
+        })
+    unplanned_visits = []
+    for k, cid, v in extra:
+        collected = sum(paid.get((d, key), 0.0) for key in keys.get(cid, [])) if k == "pharmacy" else 0.0
+        unplanned_visits.append({**base(k, cid), "id": None, "shift": "evening" if k == "doctor" else "day", "reason": "unplanned",
+                                 "tags": [], "code": None, "amount": None, "planned": False, "status": "done",
+                                 "visited_at": v["at"], "log_id": v["log_id"], "collected": round(collected, 2)})
+    cap = capacity(settings, kind)
+    for s, c in cap.items():
+        c["count"] = sum(1 for r in rows if r["shift"] == s and r["status"] not in ("postponed", "skipped"))
+        c["load"] = "over" if c["count"] > c["max"] else "under" if c["count"] < c["min"] else "ok"
+    me = (await db.execute(select(Representatives.id).where(Representatives.user_id == user.id))).scalar()
+    return {
+        "date": d.isoformat(), "rep_id": rep.id, "rep_name": rep.name, "plan_kind": kind,
+        "editable": me == rep.id and d >= _today(), "is_today": d == _today(),
+        "started_at": started, "week_day": await _week_day(db, rep.id, d),
+        "items": rows, "unplanned_visits": unplanned_visits,
+        "stats": adherence(rows + unplanned_visits), "capacity": cap,
+        "collect_total": round(sum(r["amount"] or 0 for r in rows if r["reason"] == "collection" and r["status"] != "postponed"), 2),
+    }
+
+
+def _editable_day(value: str) -> date:
+    d = _day(value)
+    if d < _today():
+        raise HTTPException(status_code=409, detail="لا يمكن تعديل خطة يوم مضى")
+    return d
+
+
+async def _snapshot(db: AsyncSession, rep: Representatives, d: date, kind: str, customer_id: int, area_id: Optional[int]) -> dict:
+    """What the plan says about a customer on that day (from the suggestions of its area)."""
+    settings = await get_settings(db)
+    if area_id is not None:
+        try:
+            area_ids = await _area_scope(db, rep, area_id)
+        except HTTPException:
+            area_ids = [area_id]
+        for c in await candidates(db, rep.user_id, area_ids, d, settings, plan_kind(rep.role)):
+            if (c["kind"], c["id"]) == (kind, customer_id):
+                return c
+    cls = (await classify(db, kind, [customer_id], _today(), int(settings["credit_days"])))[customer_id]
+    return {"reason": "manual", "tags": ["manual"], "code": cls["code"]}
+
+
+def _new_item(rep: Representatives, d: date, c: dict, shift: str, planned: bool, order: int, user: UserResponse, reason: Optional[str] = None) -> Cycle_day_items:
+    tags = list(c.get("tags") or [])
+    return Cycle_day_items(
+        representative_id=rep.id, plan_date=d.isoformat(), kind=c["kind"], customer_id=c["id"], shift=shift,
+        reason=reason or c["reason"], tags=",".join(tags) or None, code=c.get("code"), amount=c.get("amount"),
+        appointment_date=c.get("appointment_date"), need_by=c.get("need_by"), planned=planned, status="open",
+        sort_order=order, added_by=user.id, added_at=_now(),
+    )
+
+
+# ---------------------------------------------------------------- read
+
+@router.get("")
+async def get_day(date_: str = Query(..., alias="date"), rep_id: Optional[int] = Query(None),
+                  db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
+    rep = await _target_rep(db, current_user, rep_id)
+    return await _day_out(db, current_user, rep, _day(date_))
+
+
+@router.get("/{plan_date}/candidates")
+async def day_candidates(plan_date: str, area_id: int = Query(...), rep_id: Optional[int] = Query(None),
+                         db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
+    """The area's customers ranked for the day, those already in the plan marked."""
+    rep = await _target_rep(db, current_user, rep_id)
+    d = _day(plan_date)
+    area_ids = await _area_scope(db, rep, area_id)
+    settings = await get_settings(db)
+    taken = {(i.kind, i.customer_id) for i in await _items(db, rep.id, d)}
+    return [dict(c, in_plan=(c["kind"], c["id"]) in taken)
+            for c in await candidates(db, rep.user_id, area_ids, d, settings, plan_kind(rep.role))]
+
+
+# ---------------------------------------------------------------- the rep's edits
+
+@router.post("/{plan_date}/start")
+async def start_day(plan_date: str, db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
+    """The rep starts his day: calls added from now on are unplanned."""
+    rep = await _my_rep(db, current_user)
+    d = _day(plan_date)
+    if d != _today():
+        raise HTTPException(status_code=409, detail="تبدأ يوم اليوم فقط")
+    row = (await db.execute(select(Cycle_days).where(Cycle_days.representative_id == rep.id, Cycle_days.plan_date == d.isoformat()))).scalars().first()
+    if row is None:
+        db.add(Cycle_days(representative_id=rep.id, plan_date=d.isoformat(), started_at=_now()))
+    elif row.started_at is None:
+        row.started_at = _now()
+    await db.commit()
+    return await _day_out(db, current_user, rep, d)
+
+
+class AutoFillRequest(BaseModel):
+    area_id: Optional[int] = None  # default: the weekly plan's area of the day
+
+
+@router.post("/{plan_date}/autofill")
+async def autofill_day(plan_date: str, data: AutoFillRequest, db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
+    """Fill the day from the suggestions, most urgent first, up to the day's capacity. Calls already
+    in the plan stay; collection appointments are always added."""
+    rep = await _my_rep(db, current_user)
+    d = _editable_day(plan_date)
+    area_id = data.area_id or ((await _week_day(db, rep.id, d)) or {}).get("area_id")
+    if not area_id:
+        raise HTTPException(status_code=422, detail="حدّد منطقة اليوم أولاً (من الخطة الأسبوعية أو هنا)")
+    area_ids = await _area_scope(db, rep, area_id)
+    settings = await get_settings(db)
+    kind = plan_kind(rep.role)
+    items = await _items(db, rep.id, d)
+    taken = {(i.kind, i.customer_id) for i in items}
+    cap = capacity(settings, kind)
+    count = {s: sum(1 for i in items if i.shift == s and i.status == "open") for s in cap}
+    planned = (await day_started(db, rep.id, rep.user_id, d)) is None
+    order = max([i.sort_order for i in items] or [0]) + 1
+    added = 0
+    for c in await candidates(db, rep.user_id, area_ids, d, settings, kind):
+        if (c["kind"], c["id"]) in taken:
+            continue
+        if kind == "sales":
+            must = c["reason"] == "collection" and c.get("appointment_date")
+            if count["day"] >= cap["day"]["max"] and not must:
+                continue
+            shift = "day"
+        else:
+            shift = next((s for s in ("evening", "morning") if count[s] < cap[s]["max"]), None)
+            if shift is None:
+                break
+        db.add(_new_item(rep, d, c, shift, planned, order, current_user))
+        count[shift] += 1
+        order += 1
+        added += 1
+    await db.commit()
+    out = await _day_out(db, current_user, rep, d)
+    out["added"] = added
+    return out
+
+
+class AddItemRequest(BaseModel):
+    kind: str
+    customer_id: int
+    shift: Optional[str] = None
+
+
+@router.post("/{plan_date}/items")
+async def add_item(plan_date: str, data: AddItemRequest, db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
+    """Add a call by hand. After the day started it is unplanned (زيارة طارئة)."""
+    rep = await _my_rep(db, current_user)
+    d = _editable_day(plan_date)
+    kind = plan_kind(rep.role)
+    want = "pharmacy" if kind == "sales" else "doctor"
+    if data.kind != want:
+        raise HTTPException(status_code=422, detail="خطة المبيعات للصيدليات، وخطة الإعلام الطبي للأطباء")
+    shift = data.shift or shifts_for(kind)[-1]
+    if shift not in shifts_for(kind):
+        raise HTTPException(status_code=422, detail="فترة غير معروفة")
+    model = Pharmacies if want == "pharmacy" else Doctors
+    customer = await db.get(model, data.customer_id)
+    allowed = {a for g in (await _area_ids_of(db, rep)).values() for a in g["area_ids"]}
+    if customer is None or (customer.area_id not in allowed and customer.representative_id != rep.id):
+        raise HTTPException(status_code=403, detail="الزبون ليس ضمن مناطقك")
+    if (await db.execute(select(Cycle_day_items.id).where(
+            Cycle_day_items.representative_id == rep.id, Cycle_day_items.plan_date == d.isoformat(),
+            Cycle_day_items.kind == want, Cycle_day_items.customer_id == data.customer_id))).first():
+        raise HTTPException(status_code=409, detail="موجود بخطة اليوم")
+    c = dict(await _snapshot(db, rep, d, want, data.customer_id, customer.area_id), kind=want, id=data.customer_id)
+    planned = (await day_started(db, rep.id, rep.user_id, d)) is None
+    order = max([i.sort_order for i in await _items(db, rep.id, d)] or [0]) + 1
+    db.add(_new_item(rep, d, c, shift, planned, order, current_user))
+    await db.commit()
+    return await _day_out(db, current_user, rep, d)
+
+
+class ItemUpdate(BaseModel):
+    status: Optional[str] = None  # open | skipped | postponed
+    postpone_to: Optional[str] = None
+    shift: Optional[str] = None
+    note: Optional[str] = Field(None, max_length=300)
+
+
+async def _my_item(db: AsyncSession, user: UserResponse, item_id: int) -> tuple[Representatives, Cycle_day_items]:
+    rep = await _my_rep(db, user)
+    item = await db.get(Cycle_day_items, item_id)
+    if item is None or item.representative_id != rep.id:
+        raise HTTPException(status_code=404, detail="الزيارة غير موجودة بخطتك")
+    _editable_day(item.plan_date)
+    return rep, item
+
+
+@router.patch("/items/{item_id}")
+async def update_item(item_id: int, data: ItemUpdate, db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
+    """Skip a call (why in the note), postpone it to a later day, or move it between shifts."""
+    rep, item = await _my_item(db, current_user, item_id)
+    d = date.fromisoformat(item.plan_date)
+    if data.shift is not None:
+        if data.shift not in shifts_for(plan_kind(rep.role)):
+            raise HTTPException(status_code=422, detail="فترة غير معروفة")
+        item.shift = data.shift
+    if data.note is not None:
+        item.note = data.note.strip() or None
+    if data.status is not None:
+        if data.status not in ("open", "skipped", "postponed"):
+            raise HTTPException(status_code=422, detail="حالة غير معروفة")
+        if data.status == "postponed":
+            to = _day(data.postpone_to or "")
+            if not 0 < (to - d).days <= MAX_POSTPONE_DAYS:
+                raise HTTPException(status_code=422, detail=f"أجّل ليوم بعده، خلال {MAX_POSTPONE_DAYS} يوم")
+            exists = (await db.execute(select(Cycle_day_items.id).where(
+                Cycle_day_items.representative_id == rep.id, Cycle_day_items.plan_date == to.isoformat(),
+                Cycle_day_items.kind == item.kind, Cycle_day_items.customer_id == item.customer_id))).first()
+            if not exists:
+                c = {"kind": item.kind, "id": item.customer_id, "reason": item.reason, "tags": [t for t in (item.tags or "").split(",") if t],
+                     "code": item.code, "amount": item.amount, "appointment_date": item.appointment_date, "need_by": item.need_by}
+                planned = (await day_started(db, rep.id, rep.user_id, to)) is None
+                db.add(_new_item(rep, to, c, item.shift, planned, 0, current_user, reason="postponed"))
+            item.postponed_to = to.isoformat()
+        else:
+            item.postponed_to = None
+        item.status = data.status
+    await db.commit()
+    return await _day_out(db, current_user, rep, d)
+
+
+@router.delete("/items/{item_id}")
+async def remove_item(item_id: int, db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
+    rep, item = await _my_item(db, current_user, item_id)
+    d = date.fromisoformat(item.plan_date)
+    visits, paid = await fieldwork(db, rep.user_id, d, d)
+    if item_state(item, d, visits, paid, await pharmacy_keys(db, [item.customer_id] if item.kind == "pharmacy" else []))["done"]:
+        raise HTTPException(status_code=409, detail="الزيارة تمت، ما تنحذف")
+    await db.delete(item)
+    await db.commit()
+    return await _day_out(db, current_user, rep, d)
+
