@@ -232,6 +232,7 @@ async def territory_card(db: AsyncSession, rep_user_id: str, area_ids: List[int]
                 "last_visit": last[("doctor", did)].isoformat() if ("doctor", did) in last else None,
                 "linked_pharmacies": [dict(l, bought_30d=l["pharmacy_id"] in bought) for l in links.get(did, [])],
             } for did, name, _ in doctors],
+            "area_pharmacies": [{"id": pid, "name": name} for pid, name, _ in sorted(pharmacies, key=lambda p: p[1] or "")],
         }
 
     pids = [p[0] for p in pharmacies]

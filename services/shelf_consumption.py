@@ -74,8 +74,10 @@ def _product_consumption(counts: list, dels: list, now: datetime, today: date, l
         "consumed": round(i["consumed"], 1), "rate_per_day": round(max(i["consumed"], 0) / i["days"], 2),
         "other_source": i["consumed"] < 0,
     } for i in intervals]
-    rate = out_intervals[-1]["rate_per_day"] if out_intervals else None
-    prev = out_intervals[-2]["rate_per_day"] if len(out_intervals) > 1 else None
+    # a period where the shelf grew beyond our deliveries says nothing about what the pharmacy sold
+    other = bool(out_intervals and out_intervals[-1]["other_source"])
+    rate = out_intervals[-1]["rate_per_day"] if out_intervals and not other else None
+    prev = out_intervals[-2]["rate_per_day"] if len(out_intervals) > 1 and not out_intervals[-2]["other_source"] else None
     since_last = sum(q for t, q in dels if t > last_at)
     stock = last_q + since_last - (rate or 0) * max(_days(last_at, now), 0)
     stock = round(max(stock, 0), 1)
@@ -88,7 +90,7 @@ def _product_consumption(counts: list, dels: list, now: datetime, today: date, l
         "stock_now": stock, "days_left": days_left,
         "need_by": need_by.isoformat() if need_by else None,
         "status": "need_now" if days_left is not None and days_left <= lead_days else "ok",
-        "other_source": bool(out_intervals and out_intervals[-1]["other_source"]),
+        "other_source": other,
         "intervals": out_intervals,
     }
 
