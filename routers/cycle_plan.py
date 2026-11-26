@@ -174,8 +174,11 @@ async def cycle_overview(
         day = today
     settings = await get_settings(db)
     auto = await pharmacy_auto(db, today, int(settings["credit_days"]))
+    groups = list((await _area_ids_of(db, rep)).values())
+    # an area of the rep lying inside another of his areas is counted with that one, not twice
+    top = [g for g in groups if not any(h is not g and g["id"] in h["area_ids"] for h in groups)]
     areas = []
-    for g in (await _area_ids_of(db, rep)).values():
+    for g in top:
         card = await territory_card(db, rep.user_id, g["area_ids"], day, settings, auto)
         c = card["coverage"]
         areas.append({
@@ -190,6 +193,7 @@ async def cycle_overview(
     return {
         "rep_id": rep.id, "rep_name": rep.name, "month": f"{day.year}-{day.month:02d}",
         "areas": areas,
+        "plan_areas": [{"area_id": g["id"], "name": g["name"]} for g in groups],  # every area a day can go to
         "totals": {"accounts": tot("accounts"), "visited": tot("visited"), "required_visits": tot("required_visits"),
                    "done_visits": tot("done_visits"), "collections_due": tot("collections_due"),
                    "overdue_amount": round(tot("overdue_amount"), 2)},
