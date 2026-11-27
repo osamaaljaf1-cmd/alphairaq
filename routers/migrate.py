@@ -268,7 +268,7 @@ _SEED_PAGES = (
     "dashboard", "orders", "returns", "agreements", "target", "customers",
     "items", "map", "chat", "admin_users", "permissions", "areas",
     "rep_operations", "doctor_visits", "pharmacy_visits", "debts",
-    "rep_activity_map", "rep_areas", "coaching", "rep_evaluation", "cycle_plan",
+    "rep_activity_map", "rep_areas", "coaching", "rep_evaluation", "cycle_plan", "campaigns",
 )
 
 # A newly added page starts out with the same rights each role already has on
