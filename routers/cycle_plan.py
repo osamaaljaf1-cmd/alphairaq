@@ -34,7 +34,7 @@ from services.coaching_brief import BAGHDAD
 from services.customer_classification import classify, pharmacy_auto
 from services.cycle_day import daily_target, month_adherence
 from services.permission_check import has_permission
-from services.cycle_plan import customer_types, doctor_links, get_settings, territory_card
+from services.cycle_plan import customer_types, doctor_links, get_settings, territory_card, territory_summaries
 
 logger = logging.getLogger(__name__)
 
@@ -188,16 +188,16 @@ async def cycle_overview(
     top = [g for g in groups if not any(h is not g and g["id"] in h["area_ids"] for h in groups)]
     areas = []
     kind = plan_kind(rep.role)
+    sums = await territory_summaries(db, rep.user_id, top, day, settings, auto, kind)
     for g in top:
-        card = await territory_card(db, rep.user_id, g["area_ids"], day, settings, auto, kind)
-        c = card["coverage"]
+        c = sums[g["id"]]["coverage"]
         areas.append({
             "area_id": g["id"], "name": g["name"], "accounts": c["accounts"], "visited": c["visited"],
             "required_visits": c["required_visits"], "done_visits": c["done_visits"],
             "coverage_pct": round(c["visited"] / c["accounts"] * 100, 1) if c["accounts"] else None,
-            "overdue_priority": len(card["overdue_priority"]),
-            "collections_due": len(card["collections"]["appointments"]) if "collections" in card else 0,
-            "overdue_amount": card["collections"]["overdue_amount"] if "collections" in card else 0.0,
+            "overdue_priority": sums[g["id"]]["overdue_priority"],
+            "collections_due": sums[g["id"]]["collections_due"],
+            "overdue_amount": sums[g["id"]]["overdue_amount"],
         })
     tot = lambda k: sum(a[k] for a in areas)  # noqa: E731
     first = day.replace(day=1)

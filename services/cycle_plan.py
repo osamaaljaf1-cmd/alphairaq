@@ -194,6 +194,62 @@ async def bought_since(db: AsyncSession, pharmacy_ids: Iterable[int], since: dat
         printed_day >= day_start_utc(since)).distinct())).scalars().all())
 
 
+def _coverage(accounts: list, counts: dict, settings: dict) -> dict:
+    """accounts: [(kind, id, name, class)] -> how much of the month's visiting is done."""
+    visited = sum(1 for akind, cid, _, _ in accounts if counts.get((akind, cid)))
+    return {"accounts": len(accounts), "visited": visited, "remaining": len(accounts) - visited,
+            "required_visits": sum(required_per_month(settings, c["tier"]) for *_, c in accounts),
+            "done_visits": sum(counts.get((akind, cid), 0) for akind, cid, _, _ in accounts)}
+
+
+def _overdue_priority(accounts: list, last: dict, day: date, settings: dict) -> List[dict]:
+    """A / B accounts not visited within their interval (30 days / visits required a month)."""
+    out = []
+    for akind, cid, name, c in accounts:
+        if c["tier"] not in ("A", "B"):
+            continue
+        gap = 30 / max(required_per_month(settings, c["tier"]), 1)
+        lv = last.get((akind, cid))
+        if lv is None or (day - lv).days > gap:
+            out.append({"kind": akind, "id": cid, "name": name, "code": c["code"], "tier": c["tier"],
+                        "loyalty": c["loyalty"], "last_visit": lv.isoformat() if lv else None})
+    out.sort(key=lambda a: (a["tier"], a["loyalty"] != "AR", a["last_visit"] or ""))
+    return out
+
+
+async def territory_summaries(db: AsyncSession, rep_user_id: str, groups: List[dict], day: date, settings: dict,
+                              auto: Optional[dict] = None, kind: str = "sales") -> Dict[int, dict]:
+    """The month overview's numbers for each of the rep's territories ({id, area_ids}), read in one
+    pass over all of them: a rep with 19 areas used to pay for 19 territory cards (~300 queries)."""
+    today = datetime.now(timezone.utc).astimezone(BAGHDAD).date()
+    credit = int(settings["credit_days"])
+    pharmacies, doctors = await territory_accounts(db, {a for g in groups for a in g["area_ids"]})
+    counts, last = await rep_visits(db, rep_user_id, day.replace(day=1))
+    if kind == "sales":
+        auto = auto if auto is not None else await pharmacy_auto(db, today, credit)
+        cls = await classify(db, "pharmacy", [p[0] for p in pharmacies], today, credit, auto)
+        rows = [(area, ("pharmacy", pid, name, cls[pid])) for pid, name, area in pharmacies]
+        appts = [a for a in await open_appointments(db, [p[0] for p in pharmacies]) if a["date"] <= day]
+        overdue = await overdue_by_pharmacy(db, today, credit)
+    else:
+        cls = await classify(db, "doctor", [d[0] for d in doctors], today, credit)
+        rows = [(area, ("doctor", did, name, cls[did])) for did, name, area in doctors]
+        appts, overdue = [], {}
+    area_of = {pid: area for pid, _, area in pharmacies}
+    out = {}
+    for g in groups:
+        ids = set(g["area_ids"])
+        accounts = [a for area, a in rows if area in ids]
+        mine = {a[1] for a in accounts}
+        out[g["id"]] = {
+            "coverage": _coverage(accounts, counts, settings),
+            "overdue_priority": len(_overdue_priority(accounts, last, day, settings)),
+            "collections_due": sum(1 for a in appts if area_of.get(a["pharmacy_id"]) in ids),
+            "overdue_amount": round(sum(v for p, v in overdue.items() if p in mine), 2) if kind == "sales" else 0.0,
+        }
+    return out
+
+
 async def territory_card(db: AsyncSession, rep_user_id: str, area_ids: List[int], day: date, settings: dict,
                          auto: Optional[dict] = None, kind: str = "sales") -> dict:
     today = datetime.now(timezone.utc).astimezone(BAGHDAD).date()
@@ -207,23 +263,8 @@ async def territory_card(db: AsyncSession, rep_user_id: str, area_ids: List[int]
 
     accounts = ([("pharmacy", pid, name, pcls[pid]) for pid, name, _ in pharmacies] if kind == "sales"
                 else [("doctor", did, name, dcls[did]) for did, name, _ in doctors])
-    visited = sum(1 for akind, cid, _, _ in accounts if counts.get((akind, cid)))
-    required = sum(required_per_month(settings, c["tier"]) for *_, c in accounts)
-    done = sum(counts.get((akind, cid), 0) for akind, cid, _, _ in accounts)
-
-    overdue_priority = []
-    for akind, cid, name, c in accounts:
-        if c["tier"] not in ("A", "B"):
-            continue
-        gap = 30 / max(required_per_month(settings, c["tier"]), 1)
-        lv = last.get((akind, cid))
-        if lv is None or (day - lv).days > gap:
-            overdue_priority.append({"kind": akind, "id": cid, "name": name, "code": c["code"], "tier": c["tier"],
-                                     "loyalty": c["loyalty"], "last_visit": lv.isoformat() if lv else None})
-    overdue_priority.sort(key=lambda a: (a["tier"], a["loyalty"] != "AR", a["last_visit"] or ""))
-
-    coverage = {"accounts": len(accounts), "visited": visited, "remaining": len(accounts) - visited,
-                "required_visits": required, "done_visits": done}
+    coverage = _coverage(accounts, counts, settings)
+    overdue_priority = _overdue_priority(accounts, last, day, settings)
     if kind == "medical":
         links = await doctor_links(db, [d[0] for d in doctors])
         bought = await bought_since(db, {l["pharmacy_id"] for ls in links.values() for l in ls}, today - timedelta(days=30))
