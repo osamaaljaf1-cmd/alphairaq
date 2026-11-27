@@ -163,6 +163,16 @@ def peer_median(per_rep: dict[int, Optional[float]], rep_id: int) -> Optional[fl
     return median(v for r, v in per_rep.items() if r != rep_id)
 
 
+PEER_MARGIN = 2.0  # points of target achievement: a smaller gap to the peers is noise, not "below"
+
+
+def below_peers(mine: Optional[float], peers: Optional[float]) -> Optional[bool]:
+    """Is the rep clearly below the peers (by more than PEER_MARGIN points)? None: no data."""
+    if mine is None or peers is None:
+        return None
+    return mine < peers - PEER_MARGIN
+
+
 async def early_indicators(db: AsyncSession, rep_ids: list[int], start: datetime, end: datetime, target_products: dict[int, set[int]]) -> dict[int, dict]:
     """Signs that move before sales do: orders, pharmacies ordering, pharmacies buying target items."""
     out = {r: {"orders": 0, "active_pharmacies": 0, "target_buyers": 0} for r in rep_ids}

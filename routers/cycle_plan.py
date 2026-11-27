@@ -215,6 +215,16 @@ async def cycle_overview(
     }
 
 
+@router.get("/plan-areas")
+async def cycle_plan_areas(rep_id: Optional[int] = Query(None), db: AsyncSession = Depends(get_db),
+                           current_user: UserResponse = Depends(get_current_user)):
+    """The areas a day of the rep can go to: what the weekly and daily plans need, without waiting
+    for the month overview."""
+    rep = await _target_rep(db, current_user, rep_id)
+    return {"rep_id": rep.id, "plan_kind": plan_kind(rep.role),
+            "areas": [{"area_id": g["id"], "name": g["name"]} for g in (await _area_ids_of(db, rep)).values()]}
+
+
 @router.get("/territory")
 async def cycle_territory(
     area_id: int = Query(...),

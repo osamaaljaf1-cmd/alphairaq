@@ -23,7 +23,7 @@ from services.coaching_brief import month_bounds
 from services.coaching_insights import (
     DONE_STATUSES, FIRST_WARNING_DAYS, REPORTED_STATUSES, SETTINGS_DEFAULTS, SETTINGS_RANGES,
     balanced_score, coaching_quality, early_indicators, expected_pct, get_settings, latest_reported, mean,
-    month_achievement, peer_median, plan_adherence, session_effect, today_baghdad,
+    below_peers, month_achievement, peer_median, plan_adherence, session_effect, today_baghdad,
 )
 from services.permission_check import resolve_user_role
 
@@ -86,7 +86,7 @@ async def _warnings_for(db: AsyncSession, rep_ids: List[int], today: date) -> Di
     out = {}
     for rid, s in (await latest_reported(db, rep_ids)).items():
         mine, peers = ratios.get(rid), peer_median(ratios, rid)
-        gap = None if mine is None or peers is None else mine < peers
+        gap = below_peers(mine, peers)
         out[rid] = await session_effect(db, s, today, gap, labels)
     return out
 
@@ -127,6 +127,7 @@ async def insights_reps(month: Optional[str] = Query(None), db: AsyncSession = D
             "sessions": len(mine), "avg_score": mean(s.overall_pct for s in mine),
             "target_pct": a.get("target_pct"), "net_sales": a.get("net_sales"), "expected_pct": exp,
             "target_ratio": ratios.get(r.id), "peers_ratio": peer_median(ratios, r.id),
+            "below_peers": below_peers(ratios.get(r.id), peer_median(ratios, r.id)),
             "early": {k: {"now": early_now[r.id][k], "prev": early_prev[r.id][k]} for k in early_now[r.id]},
             "warning": warnings.get(r.id),
         })
@@ -207,7 +208,7 @@ async def insights_managers(month: Optional[str] = Query(None), db: AsyncSession
         effects = []
         for s in measured:
             mine_r, peers = now_ratios.get(s.representative_id), peer_median(now_ratios, s.representative_id)
-            effects.append(await session_effect(db, s, today, None if mine_r is None or peers is None else mine_r < peers, labels))
+            effects.append(await session_effect(db, s, today, below_peers(mine_r, peers), labels))
         results = mean(100 if (e["net"] or 0) > 0 or e["level"] == "excused" else 0 for e in effects) if effects else None
         roi = mean(e["net"] for e in effects if e["level"] != "excused")
 
