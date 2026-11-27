@@ -309,7 +309,7 @@ async def standings(db: AsyncSession, c: Campaigns, reps: List[Representatives])
     for lg_rows in by_league.values():
         rank = 0
         for row in lg_rows:
-            if not row["locked"]:
+            if not row["locked"] and row["value"] > 0:  # nothing yet = no place (no medal at 0%)
                 rank += 1
                 row["rank"] = rank
             else:
