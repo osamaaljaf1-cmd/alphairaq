@@ -325,7 +325,9 @@ async def _detail(db: AsyncSession, c: Campaigns, user: UserResponse) -> dict:
     if manage:
         rows = [r for r in st["rows"] if team is None or r["representative_id"] in team]
         leagues = {lg: [r for r in rs if team is None or r["representative_id"] in team] for lg, rs in st["leagues"].items()}
-        return dict(out, manage=True, rows=rows, leagues=leagues, teams=st["teams"], awards=st["awards"])
+        awards = dict(st["awards"], new_pharmacies=[a for a in st["awards"].get("new_pharmacies", [])
+                                                    if team is None or a["representative_id"] in team])
+        return dict(out, manage=True, rows=rows, leagues=leagues, teams=st["teams"], awards=awards)
     if me is None:
         raise HTTPException(status_code=403, detail="الحملات للمندوبين والمدراء")
     mine = next((r for r in st["rows"] if r["representative_id"] == me.id), None)
