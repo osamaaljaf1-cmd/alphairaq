@@ -15,18 +15,20 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from core.database import get_db
 from dependencies.auth import get_current_user
 from models.campaigns import (
-    CAMPAIGN_LEAGUES, KINDS, LEAGUES, Campaign_goals, Campaign_package_lines, Campaign_products, Campaign_rejections,
-    Campaign_results, Campaigns, Rep_leagues, Team_members, Teams,
+    CAMPAIGN_LEAGUES, KINDS, LEAGUES, Campaign_goals, Campaign_order_picks, Campaign_package_lines, Campaign_products,
+    Campaign_rejections, Campaign_results, Campaigns, Rep_leagues, Team_members, Teams,
 )
+from models.orders import Orders
 from models.products import Products
 from models.representatives import Representatives
 from routers.coaching import _team_ids
 from schemas.auth import UserResponse
 from services.access import require_view_any
+from services.coaching_brief import COUNTED_ORDER_STATUSES
 from services.campaigns import (
     TOP, badges, campaign_reps, game_reps, leagues_of, standings, suggest_goals, teams_of, today_b,
 )
-from services.permission_check import has_permission
+from services.permission_check import has_permission, resolve_user_role
 
 router = APIRouter(prefix="/api/v1/campaigns", tags=["campaigns"])
 
@@ -78,10 +80,13 @@ async def _campaign_out(db: AsyncSession, c: Campaigns) -> dict:
         Products, Products.id == Campaign_package_lines.product_id).where(Campaign_package_lines.campaign_id == c.id))).all()
     return {
         "id": c.id, "name": c.name, "kind": c.kind, "league": c.league, "start_date": c.start_date, "end_date": c.end_date,
-        "prize": c.prize, "min_collection_pct": c.min_collection_pct, "status": c.status, "state": _state(c, today_b()),
+        "prize": c.prize, "prize_value": c.prize_value, "bonus_pct": c.bonus_pct, "min_collection_pct": c.min_collection_pct, "status": c.status, "state": _state(c, today_b()),
         "products": [{"product_id": p, "name": n} for p, n in products],
-        "package": [{"product_id": l.product_id, "name": n, "min_qty": l.min_qty, "gift_qty": l.gift_qty, "bonus_pct": l.bonus_pct,
-                     "is_weak": bool(l.is_weak)} for l, n in lines],
+        # bonus_pct here is the one in force (the line's own, else the campaign's); own_bonus_pct is what the line set
+        "package": [{"product_id": l.product_id, "name": n, "min_qty": l.min_qty, "essential": bool(l.min_qty),
+                     "gift_value": l.gift_value or 0, "own_bonus_pct": l.bonus_pct,
+                     "bonus_pct": l.bonus_pct if l.bonus_pct is not None else c.bonus_pct}
+                    for l, n in sorted(lines, key=lambda x: (not x[0].min_qty, x[1] or ""))],
     }
 
 
@@ -174,10 +179,9 @@ async def delete_team(team_id: int, db: AsyncSession = Depends(get_db), current_
 
 class PackageLine(BaseModel):
     product_id: int
-    min_qty: int = Field(..., gt=0)
-    gift_qty: Optional[int] = Field(None, ge=0)
-    bonus_pct: Optional[float] = Field(None, ge=0, le=100)
-    is_weak: bool = False
+    min_qty: Optional[int] = Field(None, ge=0)  # set (> 0) = essential
+    bonus_pct: Optional[float] = Field(None, ge=0, le=100)  # None = the campaign's
+    gift_value: float = Field(0, ge=0)  # IQD per piece sold
 
 
 class CampaignIn(BaseModel):
@@ -187,6 +191,8 @@ class CampaignIn(BaseModel):
     start_date: str
     end_date: str
     prize: Optional[str] = Field(None, max_length=300)
+    prize_value: Optional[float] = Field(None, gt=0)
+    bonus_pct: Optional[float] = Field(None, ge=0, le=100)
     min_collection_pct: Optional[float] = Field(80, ge=0, le=100)
     product_ids: List[int] = []
     package: List[PackageLine] = []
@@ -206,8 +212,13 @@ def _validate(data: CampaignIn) -> None:
         raise HTTPException(status_code=422, detail="تاريخ النهاية قبل البداية")
     if data.kind == "item" and not data.product_ids:
         raise HTTPException(status_code=422, detail="اختر مادة واحدة على الأقل")
-    if data.kind == "quota" and len({l.product_id for l in data.package}) < 2:
-        raise HTTPException(status_code=422, detail="الباقة تحتاج مادتين على الأقل")
+    if data.kind == "quota":
+        if not data.prize_value:
+            raise HTTPException(status_code=422, detail="حدد قيمة الجائزة (مجموع الهدية الي يكمّل الكوتا)")
+        if not any(l.min_qty for l in data.package):
+            raise HTTPException(status_code=422, detail="الكوتا تحتاج مادة أساسية وحدة على الأقل بأقل كمية")
+        if not any(l.gift_value for l in data.package):
+            raise HTTPException(status_code=422, detail="حدد قيمة الهدية بالقطعة لمادة وحدة على الأقل")
     if any(g is not None and g <= 0 for g in data.goals.values()):
         raise HTTPException(status_code=422, detail="الهدف لازم أكبر من صفر")
 
@@ -216,6 +227,8 @@ async def _write(db: AsyncSession, c: Campaigns, data: CampaignIn, team: Optiona
     c.name, c.kind, c.league = data.name.strip(), data.kind, data.league
     c.start_date, c.end_date, c.prize = data.start_date, data.end_date, (data.prize or "").strip() or None
     c.min_collection_pct = data.min_collection_pct if data.kind in ("item", "quota") else None
+    c.prize_value = data.prize_value if data.kind == "quota" else None
+    c.bonus_pct = data.bonus_pct if data.kind == "quota" else None
     await db.flush()
     await db.execute(delete(Campaign_products).where(Campaign_products.campaign_id == c.id))
     await db.execute(delete(Campaign_package_lines).where(Campaign_package_lines.campaign_id == c.id))
@@ -223,11 +236,9 @@ async def _write(db: AsyncSession, c: Campaigns, data: CampaignIn, team: Optiona
         for pid in dict.fromkeys(data.product_ids):
             db.add(Campaign_products(campaign_id=c.id, product_id=pid))
     if data.kind == "quota":
-        lines = list({l.product_id: l for l in data.package}.values())
-        weak = next((l.product_id for l in lines if l.is_weak), max(lines, key=lambda l: l.min_qty).product_id)
-        for l in lines:
-            db.add(Campaign_package_lines(campaign_id=c.id, product_id=l.product_id, min_qty=l.min_qty, gift_qty=l.gift_qty,
-                                          bonus_pct=l.bonus_pct, is_weak=l.product_id == weak))
+        for l in {l.product_id: l for l in data.package}.values():
+            db.add(Campaign_package_lines(campaign_id=c.id, product_id=l.product_id, min_qty=l.min_qty or None,
+                                          bonus_pct=l.bonus_pct, gift_value=l.gift_value))
     await _write_goals(db, c, data.goals, team)
 
 
@@ -293,7 +304,7 @@ async def delete_campaign(campaign_id: int, db: AsyncSession = Depends(get_db), 
     c = await _campaign(db, campaign_id)
     if c.status == "final":
         raise HTTPException(status_code=409, detail="النتائج معتمدة — ما تنحذف")
-    for model in (Campaign_products, Campaign_package_lines, Campaign_goals, Campaign_rejections):
+    for model in (Campaign_products, Campaign_package_lines, Campaign_goals, Campaign_rejections, Campaign_order_picks):
         await db.execute(delete(model).where(model.campaign_id == c.id))
     await db.delete(c)
     await db.commit()
@@ -416,8 +427,62 @@ async def packages(db: AsyncSession = Depends(get_db), current_user: UserRespons
         if league and c.league not in ("all", league):
             continue
         item = await _campaign_out(db, c)
-        out.append({"campaign_id": c.id, "name": c.name, "end_date": c.end_date, "lines": item["package"]})
+        out.append({"campaign_id": c.id, "name": c.name, "end_date": c.end_date, "prize": c.prize, "prize_value": c.prize_value,
+                    "lines": item["package"]})
     return out
+
+
+async def running_quota(db: AsyncSession, campaign_id: int) -> Campaigns:
+    """The quota campaign an order may be pinned to: running today (the order screen's list)."""
+    c = await db.get(Campaigns, campaign_id)
+    today = today_b().isoformat()
+    if c is None or c.kind != "quota" or c.status != "active" or not (c.start_date <= today <= c.end_date):
+        raise HTTPException(status_code=422, detail="حملة الكوتا غير جارية")
+    return c
+
+
+class PickIn(BaseModel):
+    campaign_id: Optional[int] = None
+
+
+async def _order_for_pick(db: AsyncSession, order_id: int, user: UserResponse, change: bool = False) -> Orders:
+    """The order edit rules (routers/order_edits.py): a rep his own order while pending, anyone else an
+    order in his scope with edit on orders; the campaign is fixed once the order is printed."""
+    from routers.order_deliveries import _order_visible  # late: the orders routers are not needed at load
+
+    o = await db.get(Orders, order_id)
+    if o is None:
+        raise HTTPException(status_code=404, detail="الطلبية غير موجودة")
+    role = await resolve_user_role(db, user)
+    if role == "rep":
+        if o.user_id != str(user.id) or (change and o.status != "pending"):
+            raise HTTPException(status_code=403, detail="تگدر تغيّر حملة طلبيتك بس وهي معلّقة")
+    elif role not in (None, "admin"):
+        if not await _order_visible(db, user, o) or (change and not await has_permission(db, role, "orders", "edit")):
+            raise HTTPException(status_code=403, detail="هذا الطلب خارج نطاق صلاحياتك")
+    if change and o.status in COUNTED_ORDER_STATUSES:
+        raise HTTPException(status_code=409, detail="انطبعت الطلبية — حملتها ما تتغير")
+    return o
+
+
+@router.get("/order-pick/{order_id}")
+async def get_order_pick(order_id: int, db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
+    await _order_for_pick(db, order_id, current_user)
+    cid = (await db.execute(select(Campaign_order_picks.campaign_id).where(Campaign_order_picks.order_id == order_id))).scalar_one_or_none()
+    return {"campaign_id": cid}
+
+
+@router.put("/order-pick/{order_id}")
+async def set_order_pick(order_id: int, data: PickIn, db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
+    """Pin an order to a quota campaign (or unpin it with null) - used when an order is edited."""
+    await _order_for_pick(db, order_id, current_user, change=True)
+    if data.campaign_id is not None:
+        await running_quota(db, data.campaign_id)
+    await db.execute(delete(Campaign_order_picks).where(Campaign_order_picks.order_id == order_id))
+    if data.campaign_id is not None:
+        db.add(Campaign_order_picks(order_id=order_id, campaign_id=data.campaign_id, picked_by=current_user.id))
+    await db.commit()
+    return {"campaign_id": data.campaign_id}
 
 
 @router.get("/{campaign_id}")

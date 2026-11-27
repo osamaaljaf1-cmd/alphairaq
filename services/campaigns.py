@@ -5,8 +5,10 @@
   (shelf counts + our deliveries), not on what was loaded into them.
 - collection: net received of his non-cancelled payments in the window (every dinar the same, so
   nothing rewards letting a debt age).
-- quota: his printed orders in the window holding every package product at its minimum (one package
-  per order); the weak product's units beside it.
+- quota: his printed orders in the window that the customer pinned to this campaign in the order
+  screen: every essential product at its minimum, and the gift values of the campaign products sold
+  (qty x gift value per piece, bonus pieces not counted) add up; each prize_value of them is one
+  quota (400,000 on a 200,000 campaign = 2).
 - gatekeeper (item / quota): collected / sold in the window >= the campaign's %, else "locked".
 - ranking by % of the rep's own goal, per league; a team scores the mean % of its members."""
 import math
@@ -19,7 +21,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from models.activity_logs import Activity_logs
 from models.campaigns import (
-    Campaign_goals, Campaign_package_lines, Campaign_products, Campaign_rejections, Campaigns, Rep_leagues, Team_members, Teams,
+    Campaign_goals, Campaign_order_picks, Campaign_package_lines, Campaign_products, Campaign_rejections, Campaigns, Rep_leagues,
+    Team_members, Teams,
 )
 from models.cycle import Customer_types, type_from_name
 from models.order_items import Order_items
@@ -123,26 +126,36 @@ async def collected(db: AsyncSession, reps: List[Representatives], s: datetime, 
     return out
 
 
-async def packages_sold(db: AsyncSession, rep_ids: List[int], lines: List[Campaign_package_lines], s: datetime, e: datetime) -> Dict[int, dict]:
-    """{rep_id: {packages, weak_units}}: orders holding every package product at its minimum."""
-    mins = {l.product_id: l.min_qty for l in lines}
-    weak = next((l.product_id for l in lines if l.is_weak), None)
-    per_order: Dict[int, dict] = {}
+def quota_of(lines: List[Campaign_package_lines], prize_value: Optional[float], qtys: Dict[int, float]) -> dict:
+    """One order's quota: {gift, quotas, missing}. qtys = {product_id: sold qty}."""
+    missing = [l.product_id for l in lines if l.min_qty and qtys.get(l.product_id, 0) < l.min_qty]
+    gift = sum(qtys.get(l.product_id, 0) * (l.gift_value or 0) for l in lines)
+    quotas = int(gift // prize_value) if prize_value and not missing else 0
+    return {"gift": gift, "quotas": quotas, "missing": missing}
+
+
+async def packages_sold(db: AsyncSession, c: Campaigns, rep_ids: List[int], s: datetime, e: datetime) -> Dict[int, dict]:
+    """{rep_id: {packages, gift}}: the quotas of his printed orders pinned to this campaign."""
+    lines = list((await db.execute(select(Campaign_package_lines).where(Campaign_package_lines.campaign_id == c.id))).scalars().all())
+    per_order: Dict[int, Dict[int, float]] = {}
     owner: Dict[int, int] = {}
     for oid, rid, pid, qty in (await db.execute(
         select(Orders.id, Orders.representative_id, Order_items.product_id, Order_items.quantity)
-        .join(Orders, Orders.id == Order_items.order_id).where(
+        .join(Orders, Orders.id == Order_items.order_id)
+        .join(Campaign_order_picks, Campaign_order_picks.order_id == Orders.id).where(
+            Campaign_order_picks.campaign_id == c.id,
             Orders.representative_id.in_(rep_ids or [-1]), Orders.status.in_(COUNTED_ORDER_STATUSES),
-            Order_items.product_id.in_(list(mins) or [-1]), _printed >= s, _printed < e))).all():
+            Order_items.product_id.in_([l.product_id for l in lines] or [-1]), _printed >= s, _printed < e))).all():
         owner[oid] = rid
         per_order.setdefault(oid, {})
         per_order[oid][pid] = per_order[oid].get(pid, 0) + float(qty or 0)
     out: Dict[int, dict] = {}
     for oid, qtys in per_order.items():
-        if all(qtys.get(p, 0) >= m for p, m in mins.items()):
-            row = out.setdefault(owner[oid], {"packages": 0, "weak_units": 0.0})
-            row["packages"] += 1
-            row["weak_units"] += qtys.get(weak, 0) if weak else 0
+        q = quota_of(lines, c.prize_value, qtys)
+        if q["quotas"]:
+            row = out.setdefault(owner[oid], {"packages": 0, "gift": 0.0})
+            row["packages"] += q["quotas"]
+            row["gift"] += q["gift"]
     return out
 
 
@@ -209,9 +222,8 @@ async def measure(db: AsyncSession, c: Campaigns, reps: List[Representatives], s
         for rid, v in (await collected(db, reps, s, e)).items():
             out[rid]["value"] = v
     else:
-        lines = list((await db.execute(select(Campaign_package_lines).where(Campaign_package_lines.campaign_id == c.id))).scalars().all())
-        for rid, v in (await packages_sold(db, ids, lines, s, e)).items():
-            out[rid] = {"value": float(v["packages"]), "extra": {"weak_units": v["weak_units"]}}
+        for rid, v in (await packages_sold(db, c, ids, s, e)).items():
+            out[rid] = {"value": float(v["packages"]), "extra": {"gift": v["gift"]}}
     return out
 
 
@@ -231,7 +243,8 @@ async def suggest_goals(db: AsyncSession, c: Campaigns, reps: List[Representativ
             products = list((await db.execute(select(Campaign_products.product_id).where(Campaign_products.campaign_id == c.id))).scalars().all())
         else:
             lines = list((await db.execute(select(Campaign_package_lines).where(Campaign_package_lines.campaign_id == c.id))).scalars().all())
-            weak = next((l for l in lines if l.is_weak), None)
+            # the essential product with the largest minimum stands for the quota (its target / minimum)
+            weak = max((l for l in lines if l.min_qty), key=lambda l: l.min_qty, default=None)
             products = [weak.product_id] if weak else []
         targets: Dict[int, float] = {}
         for rid, qty in (await db.execute(select(Rep_targets.representative_id, func.sum(Rep_targets.target_qty)).where(

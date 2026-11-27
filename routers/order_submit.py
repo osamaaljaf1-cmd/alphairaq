@@ -21,6 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.database import get_db
 from dependencies.auth import get_current_user
+from models.campaigns import Campaign_order_picks
 from models.order_items import Order_items
 from models.order_submissions import Order_submissions
 from models.orders import Orders
@@ -57,6 +58,8 @@ class SubmitOrder(BaseModel):
     items: List[SubmitItem] = Field(min_length=1, max_length=300)
     # the person was told an identical order was just made and still wants this one
     confirm_duplicate: bool = False
+    # the running quota campaign the customer chose for this order (routers/campaigns.py)
+    campaign_id: Optional[int] = None
 
 
 def _fingerprint(pharmacy_id: int, total: float, items) -> tuple:
@@ -117,6 +120,10 @@ async def submit_order(
 
     # 3. the order and all its lines together
     now = datetime.now(timezone.utc)
+    if data.campaign_id is not None:
+        from routers.campaigns import running_quota  # late: keeps the order path free of the campaigns import at load
+
+        await running_quota(db, data.campaign_id)
     try:
         order = Orders(
             user_id=me,
@@ -145,6 +152,8 @@ async def submit_order(
                     agreement_id=it.agreement_id,
                 )
             )
+        if data.campaign_id is not None:
+            db.add(Campaign_order_picks(order_id=order.id, campaign_id=data.campaign_id, picked_by=me))
         db.add(Order_submissions(client_request_id=key, user_id=me, order_id=order.id))
         await db.commit()
     except IntegrityError:

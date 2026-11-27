@@ -92,3 +92,19 @@ New tables only (create_all): `campaigns`, `campaign_products`, `campaign_packag
 
 ## Left to the builder
 Layout and copy of the screens, exact query shapes, caching.
+
+## Revision 2026-11-28: quota by gift value (owner)
+
+Replaces the "package of a weak + a strong product" quota above.
+- Each quota product has a **bonus %** (free pieces, e.g. 10% = 10+1; the campaign sets one % for all,
+  a product may set its own) and a **gift value per piece** (IQD).
+- **Essential** products carry a minimum quantity and must be in the order at it; non-essential ones
+  are at the customer's choice.
+- The campaign has a **prize value**. Gift = sum of sold qty x gift value (bonus pieces not counted);
+  each prize value of gift is one quota (400,000 on a 200,000 campaign = 2 quotas).
+- Several quota campaigns may run together; the customer chooses one per order in the order screen
+  (stored in `campaign_order_picks`). Only orders pinned to the campaign count, printed in the window.
+- The order screen adds the essentials at their minimum with their bonus, shows the gift total against
+  the prize, and says what to add (to the next quota or to a bigger prize) or that it is over.
+- Builder calls: one essential minimum covers every quota of the order; the campaign of an order is
+  fixed once it is printed; a rep changes it on his own pending order only (the order edit rules).
