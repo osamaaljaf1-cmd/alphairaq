@@ -1,7 +1,9 @@
 """Daily Call Plan of the Cycle Plan (permission page "cycle_plan"): the calls of a rep's day, filled
 by hand or by Auto-Fill, ticked off by his visit logs and payments, with planned vs unplanned calls
 and the adherence. A sales rep's day is pharmacies and collections; a medical rep's is doctors, in
-a morning and an evening shift. The rep edits his own days (today and later); a manager reads.
+a morning and an evening shift. The rep edits his own days (today and later); a manager (or the
+admin) can build and edit them too (fill, add, skip, postpone, remove), while starting the day, the
+visits and the nearby replacement stay the rep's own field work.
 When a call falls through, the nearest customer of the same territory that still needs a visit can
 replace it (a reserve call, so the day's adherence keeps it).
 
@@ -22,7 +24,8 @@ from models.cycle import Cycle_day_items, Cycle_days, Cycle_week_days, Cycle_wee
 from models.doctors import Doctors
 from models.pharmacies import Pharmacies
 from models.representatives import Representatives
-from routers.cycle_plan import _area_ids_of, _day, _my_rep, _now, _target_rep, _today
+from routers.cycle_plan import PAGE, REP_ROLES, _area_ids_of, _day, _my_rep, _now, _target_rep, _today
+from services.access import require_view_any
 from schemas.auth import UserResponse
 from services.customer_classification import classify
 from services.cycle_day import (
@@ -46,6 +49,16 @@ async def _week_day(db: AsyncSession, rep_id: int, d: date) -> Optional[dict]:
         .where(Cycle_weeks.representative_id == rep_id, Cycle_week_days.plan_date == d.isoformat())
     )).first()
     return {"area_id": row[0], "week_status": row[1], "area_name": row[2]} if row else None
+
+
+async def _plan_rep(db: AsyncSession, user: UserResponse, rep_id: Optional[int]) -> Representatives:
+    """Whose day plan is edited: a rep's own; a manager's team member or, for the admin, anyone."""
+    role = await require_view_any(db, user, (PAGE,))
+    if role in REP_ROLES:
+        return await _my_rep(db, user)
+    if role not in ("manager", "admin", None):
+        raise HTTPException(status_code=403, detail="خطة اليوم يعدلها المندوب أو المدير")
+    return await _target_rep(db, user, rep_id)
 
 
 async def _area_scope(db: AsyncSession, rep: Representatives, area_id: int) -> List[int]:
@@ -118,9 +131,11 @@ async def _day_out(db: AsyncSession, user: UserResponse, rep: Representatives, d
                          and r["status"] not in ("postponed", "skipped"))
         c["load"] = "over" if c["count"] > c["max"] else "under" if c["count"] < c["min"] else "ok"
     me = (await db.execute(select(Representatives.id).where(Representatives.user_id == user.id))).scalar()
+    own = me == rep.id
+    manages = not own and (await require_view_any(db, user, (PAGE,))) in ("manager", "admin", None)
     return {
         "date": d.isoformat(), "rep_id": rep.id, "rep_name": rep.name, "plan_kind": kind,
-        "editable": me == rep.id and d >= _today(), "is_today": d == _today(),
+        "editable": (own or manages) and d >= _today(), "own": own, "is_today": d == _today(),
         "started_at": started, "week_day": await _week_day(db, rep.id, d),
         "items": rows, "unplanned_visits": unplanned_visits,
         "stats": adherence(rows + unplanned_visits), "capacity": cap,
@@ -205,6 +220,7 @@ async def start_day(plan_date: str, db: AsyncSession = Depends(get_db), current_
 
 class AutoFillRequest(BaseModel):
     area_id: Optional[int] = None  # default: the weekly plan's area of the day
+    rep_id: Optional[int] = None  # a manager filling a rep's day
 
 
 @router.post("/{plan_date}/autofill")
@@ -213,7 +229,7 @@ async def autofill_day(plan_date: str, data: AutoFillRequest, db: AsyncSession =
     in the plan stay; collection appointments are always added. A sales day takes the rep's daily
     visits as main calls, then the reserve; if the area runs out first, ``short`` says how many main
     calls are missing (another area can complete the day)."""
-    rep = await _my_rep(db, current_user)
+    rep = await _plan_rep(db, current_user, data.rep_id)
     d = _editable_day(plan_date)
     area_id = data.area_id or ((await _week_day(db, rep.id, d)) or {}).get("area_id")
     if not area_id:
@@ -265,12 +281,13 @@ class AddItemRequest(BaseModel):
     kind: str
     customer_id: int
     shift: Optional[str] = None
+    rep_id: Optional[int] = None  # a manager adding to a rep's day
 
 
 @router.post("/{plan_date}/items")
 async def add_item(plan_date: str, data: AddItemRequest, db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
     """Add a call by hand. After the day started it is unplanned (زيارة طارئة)."""
-    rep = await _my_rep(db, current_user)
+    rep = await _plan_rep(db, current_user, data.rep_id)
     d = _editable_day(plan_date)
     kind = plan_kind(rep.role)
     want = "pharmacy" if kind == "sales" else "doctor"
@@ -283,7 +300,7 @@ async def add_item(plan_date: str, data: AddItemRequest, db: AsyncSession = Depe
     customer = await db.get(model, data.customer_id)
     allowed = {a for g in (await _area_ids_of(db, rep)).values() for a in g["area_ids"]}
     if customer is None or (customer.area_id not in allowed and customer.representative_id != rep.id):
-        raise HTTPException(status_code=403, detail="الزبون ليس ضمن مناطقك")
+        raise HTTPException(status_code=403, detail="الزبون ليس ضمن مناطق المندوب")
     if (await db.execute(select(Cycle_day_items.id).where(
             Cycle_day_items.representative_id == rep.id, Cycle_day_items.plan_date == d.isoformat(),
             Cycle_day_items.kind == want, Cycle_day_items.customer_id == data.customer_id))).first():
@@ -313,10 +330,23 @@ async def _my_item(db: AsyncSession, user: UserResponse, item_id: int) -> tuple[
     return rep, item
 
 
+async def _plan_item(db: AsyncSession, user: UserResponse, item_id: int) -> tuple[Representatives, Cycle_day_items]:
+    """A call the user may edit: the rep's own, or (a manager / the admin) one of a rep he plans for."""
+    role = await require_view_any(db, user, (PAGE,))
+    if role in REP_ROLES:
+        return await _my_item(db, user, item_id)
+    item = await db.get(Cycle_day_items, item_id)
+    if item is None:
+        raise HTTPException(status_code=404, detail="الزيارة غير موجودة")
+    rep = await _plan_rep(db, user, item.representative_id)
+    _editable_day(item.plan_date)
+    return rep, item
+
+
 @router.patch("/items/{item_id}")
 async def update_item(item_id: int, data: ItemUpdate, db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
     """Skip a call (why in the note), postpone it to a later day, or move it between shifts."""
-    rep, item = await _my_item(db, current_user, item_id)
+    rep, item = await _plan_item(db, current_user, item_id)
     d = date.fromisoformat(item.plan_date)
     if data.shift is not None:
         if data.shift not in shifts_for(plan_kind(rep.role)):
@@ -351,7 +381,7 @@ async def update_item(item_id: int, data: ItemUpdate, db: AsyncSession = Depends
 
 @router.delete("/items/{item_id}")
 async def remove_item(item_id: int, db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
-    rep, item = await _my_item(db, current_user, item_id)
+    rep, item = await _plan_item(db, current_user, item_id)
     d = date.fromisoformat(item.plan_date)
     visits, paid = await fieldwork(db, rep.user_id, d, d)
     if item_state(item, d, visits, paid, await pharmacy_keys(db, [item.customer_id] if item.kind == "pharmacy" else []))["done"]:
