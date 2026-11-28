@@ -65,6 +65,21 @@ def setup_logging():
     logger.info(f"Timestamp: {timestamp}")
 
 
+async def _seed_permissions_at_startup(logger) -> None:
+    """The permission rows of pages added since the last start (a failure never stops the app)."""
+    try:
+        from core.database import db_manager
+        from routers.migrate import seed_missing_permissions
+
+        if db_manager.async_session_maker is None:
+            return
+        async with db_manager.async_session_maker() as db:
+            added = [r for r in await seed_missing_permissions(db) if ": added" in r or "error" in r]
+        logger.info(f"Permission seeding at startup: {len(added)} change(s) {added[:20]}")
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"Permission seeding at startup failed: {e}")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     logger = logging.getLogger(__name__)
@@ -74,6 +89,7 @@ async def lifespan(app: FastAPI):
     await initialize_database()
     await initialize_mock_data()
     await initialize_admin_user()
+    await _seed_permissions_at_startup(logger)
     # MODULE_STARTUP_END
 
     logger.info("=== Application startup completed successfully ===")

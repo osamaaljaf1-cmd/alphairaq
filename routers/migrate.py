@@ -303,6 +303,13 @@ async def seed_permissions(
     """
     # It writes the permission matrix: any logged-in user used to be able to call it.
     await require_admin(db, current_user, strict=True)
+    return {"success": True, "results": await seed_missing_permissions(db)}
+
+
+async def seed_missing_permissions(db: AsyncSession) -> list:
+    """Insert the permission rows missing for any role + page (existing rows are never changed).
+    Runs at startup too, so a new page opens for the admin without first visiting the Permissions
+    page (the frontend shows a page only when its row says can_view)."""
     results = []
 
     # Custom roles (added via /api/v1/custom-roles) also need a row per page —
@@ -394,7 +401,7 @@ async def seed_permissions(
     else:
         results.append("All permission records already exist")
 
-    return {"success": True, "results": results}
+    return results
 
 
 @router.post("/grant-visit-permissions")
