@@ -286,6 +286,7 @@ class WeekDayRequest(BaseModel):
     plan_date: str
     area_id: Optional[int] = None  # None removes the day
     note: Optional[str] = Field(None, max_length=300)
+    rep_id: Optional[int] = None  # a manager changing a rep's plan
 
 
 async def _my_rep(db: AsyncSession, user: UserResponse) -> Representatives:
@@ -296,13 +297,44 @@ async def _my_rep(db: AsyncSession, user: UserResponse) -> Representatives:
     return me
 
 
+async def _manager_change_day(db: AsyncSession, user: UserResponse, ws: date, d: date, data: WeekDayRequest) -> dict:
+    """A manager (or admin) changes a day of a plan the rep already made - in any status, which stays
+    as it is - from today on. He does not make a plan for the rep. The day is marked with his name."""
+    rep = await _target_rep(db, user, data.rep_id)
+    w = await _week(db, rep.id, ws.isoformat())
+    if w is None or not (await db.execute(select(Cycle_week_days.id).where(Cycle_week_days.week_id == w.id))).first():
+        raise HTTPException(status_code=409, detail="المندوب ما حط خطة هذا الأسبوع بعد — المدير يغيّر بخطته بس")
+    if d < _today():
+        raise HTTPException(status_code=422, detail="هذا اليوم فات — يتغير من اليوم وطالع")
+    if data.area_id is not None:
+        allowed = {a for g in (await _area_ids_of(db, rep)).values() for a in g["area_ids"]}
+        if data.area_id not in allowed:
+            raise HTTPException(status_code=422, detail="المنطقة ليست من مناطق المندوب")
+    row = (await db.execute(select(Cycle_week_days).where(Cycle_week_days.week_id == w.id, Cycle_week_days.plan_date == d.isoformat()))).scalars().first()
+    note = f"غيّرها {await _display_name(db, user.id) or 'المدير'}"
+    if data.area_id is None:
+        if row is not None:
+            await db.delete(row)
+    elif row is None:
+        db.add(Cycle_week_days(week_id=w.id, plan_date=d.isoformat(), area_id=data.area_id, note=note))
+    elif row.area_id != data.area_id:
+        row.area_id, row.note = data.area_id, note
+    await db.commit()
+    return await _week_out(db, w, rep, ws.isoformat())
+
+
 @router.put("/weeks/{week_start}/days")
 async def set_week_day(week_start: str, data: WeekDayRequest, db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
     ws = _saturday(week_start)
-    rep = await _my_rep(db, current_user)
     d = _day(data.plan_date)
     if not 0 <= (d - ws).days < WORK_DAYS:
         raise HTTPException(status_code=422, detail="اليوم خارج هذا الأسبوع")
+    role = await require_view_any(db, current_user, (PAGE,))
+    if role not in REP_ROLES:
+        if role not in ("manager", "admin", None):
+            raise HTTPException(status_code=403, detail="المندوب يضع خطته، والمدير يعتمدها")
+        return await _manager_change_day(db, current_user, ws, d, data)
+    rep = await _my_rep(db, current_user)
     if data.area_id is not None:
         allowed = {a for g in (await _area_ids_of(db, rep)).values() for a in g["area_ids"]}
         if data.area_id not in allowed:
