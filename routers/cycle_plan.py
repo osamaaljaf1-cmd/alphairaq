@@ -298,18 +298,24 @@ async def _my_rep(db: AsyncSession, user: UserResponse) -> Representatives:
 
 
 async def _manager_change_day(db: AsyncSession, user: UserResponse, ws: date, d: date, data: WeekDayRequest) -> dict:
-    """A manager (or admin) changes a day of a plan the rep already made - in any status, which stays
-    as it is - from today on. He does not make a plan for the rep. The day is marked with his name."""
+    """A manager (or admin) sets a day of the rep's plan from today on, the day marked with his name.
+    A plan the rep made keeps its status; a week the rep has not planned is started by the manager as
+    approved (he decided it, nothing waits for approval)."""
     rep = await _target_rep(db, user, data.rep_id)
-    w = await _week(db, rep.id, ws.isoformat())
-    if w is None or not (await db.execute(select(Cycle_week_days.id).where(Cycle_week_days.week_id == w.id))).first():
-        raise HTTPException(status_code=409, detail="المندوب ما حط خطة هذا الأسبوع بعد — المدير يغيّر بخطته بس")
     if d < _today():
         raise HTTPException(status_code=422, detail="هذا اليوم فات — يتغير من اليوم وطالع")
     if data.area_id is not None:
         allowed = {a for g in (await _area_ids_of(db, rep)).values() for a in g["area_ids"]}
         if data.area_id not in allowed:
             raise HTTPException(status_code=422, detail="المنطقة ليست من مناطق المندوب")
+    w = await _week(db, rep.id, ws.isoformat())
+    if w is None:
+        if data.area_id is None:
+            return await _week_out(db, None, rep, ws.isoformat())
+        w = Cycle_weeks(representative_id=rep.id, rep_user_id=rep.user_id, week_start=ws.isoformat(),
+                        status="approved", decided_by=user.id, decided_at=_now())
+        db.add(w)
+        await db.flush()
     row = (await db.execute(select(Cycle_week_days).where(Cycle_week_days.week_id == w.id, Cycle_week_days.plan_date == d.isoformat()))).scalars().first()
     note = f"غيّرها {await _display_name(db, user.id) or 'المدير'}"
     if data.area_id is None:
