@@ -96,8 +96,13 @@ async def open_appointments(db: AsyncSession, pharmacy_ids: List[int]) -> List[d
     logs = (await db.execute(select(Activity_logs).where(
         Activity_logs.type == "pharmacy_visit", Activity_logs.collection_date.isnot(None),
         Activity_logs.pharmacy_id.in_(pharmacy_ids)))).scalars().all()
-    return [{"pharmacy_id": r["log"].pharmacy_id, "pharmacy_name": r["log"].pharmacy_name,
-             "date": r["log"].collection_date, "number": r["number"]} for r in await _resolve_appointments(db, list(logs))]
+    nearest: Dict[int, dict] = {}  # a customer with two appointments is still one call, at the nearer date
+    for r in await _resolve_appointments(db, list(logs)):
+        pid = r["log"].pharmacy_id
+        if pid not in nearest or r["date"] < nearest[pid]["date"]:
+            nearest[pid] = {"pharmacy_id": pid, "pharmacy_name": r["log"].pharmacy_name, "date": r["date"],
+                            "number": r["number"], "invoices": r["invoices"]}
+    return list(nearest.values())
 
 
 async def customer_types(db: AsyncSession, pharmacies: Iterable[tuple]) -> Dict[int, str]:

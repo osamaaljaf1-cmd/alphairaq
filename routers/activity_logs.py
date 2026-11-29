@@ -139,6 +139,15 @@ class ShelfItem(BaseModel):
     quantity: float = Field(..., ge=0)
 
 
+class AppointmentIn(BaseModel):
+    """One collection appointment of a debt follow-up visit."""
+    date: date
+    invoices: List[str] = []  # the invoices it is for; none = the customer's debt as a whole
+
+
+MAX_APPOINTMENTS = 4
+
+
 class PharmacyVisitRequest(BaseModel):
     """Schema for logging a pharmacy visit"""
     pharmacy_id: int
@@ -149,6 +158,9 @@ class PharmacyVisitRequest(BaseModel):
     lat: Optional[float] = None
     lng: Optional[float] = None
     collection_date: Optional[date] = None
+    # a debt follow-up can take several appointments (different dates, each for some invoices);
+    # collection_date is then the nearest of them
+    appointments: Optional[List[AppointmentIn]] = None
     shelf: Optional[List[ShelfItem]] = None  # the shelf count, when the rep took one
 
 
@@ -215,6 +227,25 @@ async def log_pharmacy_visit(
         known = set((await db.execute(_select(Products.id).where(Products.id.in_(ids)))).scalars().all())
         if ids - known:
             raise HTTPException(status_code=422, detail="مادة غير معروفة في جرد الرف")
+    appointments = []
+    if data.appointments and data.visit_type == "debt_follow_up":
+        seen_dates, seen_invoices = set(), set()
+        for a in data.appointments:
+            invoices = sorted({i.strip() for i in a.invoices if i and i.strip()})
+            if a.date in seen_dates:
+                raise HTTPException(status_code=422, detail="كل موعد لازم يكون بتاريخ مختلف")
+            if seen_invoices & set(invoices):
+                raise HTTPException(status_code=422, detail="القائمة الوحدة تنحط بموعد واحد بس")
+            seen_dates.add(a.date)
+            seen_invoices |= set(invoices)
+            appointments.append((a.date, invoices))
+        if len(appointments) > MAX_APPOINTMENTS:
+            raise HTTPException(status_code=422, detail=f"أكثر شي {MAX_APPOINTMENTS} مواعيد بالزيارة")
+        appointments.sort()
+        data.collection_date = appointments[0][0]
+        from routers.collections import ensure_appointments_table
+
+        await ensure_appointments_table(db)
 
     service = Activity_logsService(db)
     try:
@@ -235,6 +266,16 @@ async def log_pharmacy_visit(
         result = await service.create(visit_data, user_id=str(current_user.id))
         if not result:
             raise HTTPException(status_code=400, detail="Failed to log pharmacy visit")
+        if appointments:
+            import json as _json
+            from models.collection_appointments import CollectionAppointments
+
+            for d, invoices in appointments:
+                db.add(CollectionAppointments(
+                    log_id=result.id, collection_date=d,
+                    invoices=_json.dumps(invoices, ensure_ascii=False) if invoices else None,
+                ))
+            await db.commit()
         if data.shelf:
             from models.shelf import Shelf_counts
 

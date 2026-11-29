@@ -3,10 +3,16 @@
 An appointment is a pharmacy visit of type debt_follow_up that carries a collection date.
 The rules that decide which ones are still open (see _resolve_appointments):
 
-- only the LATEST appointment of a customer counts: when the rep visits on the collection
-  day, the customer has not paid and the rep gives a new date, the new date replaces the old;
-- an appointment ends when the customer pays after it was taken, or when the customer owes
-  nothing any more (the debt was settled in the accounting program, or never existed);
+- only the LATEST debt follow-up visit of a customer counts: when the rep visits on the
+  collection day, the customer has not paid and the rep gives a new date, the new date replaces
+  the old;
+- one visit can take several appointments on different dates, each optionally tied to some of
+  the customer's invoices (collection_appointments; an older visit has the single date of its
+  activity_logs.collection_date, tied to no invoice);
+- an appointment tied to invoices ends when they are all paid off; one tied to no invoice ends
+  with a payment made after it was taken (each such payment ends the nearest one), a payment
+  that only went to the visit's tied invoices aside; every appointment ends when the customer
+  owes nothing any more (the debt was settled in the accounting program, or never existed);
 - each open appointment carries its number (how many appointments the customer went through
   since the last payment, so 2 = did not pay at the first date), when it was taken, and, once
   its day has come, whether the rep visited the customer that day.
@@ -24,7 +30,9 @@ from core.database import get_db
 from dependencies.auth import get_current_user
 from models.activity_logs import Activity_logs
 from models.app_users import App_users
+from models.collection_appointments import CollectionAppointments
 from models.debts import Debts
+from models.payment_details import PaymentDetails
 from models.payments import Payments
 from models.pharmacies import Pharmacies
 from models.representatives import Representatives
@@ -54,6 +62,8 @@ class CollectionItem(BaseModel):
     pharmacy_id: Optional[int] = None
     pharmacy_name: Optional[str] = None
     collection_date: str
+    invoices: List[str] = []  # the invoices this appointment is for (none: the customer's debt as a whole)
+    key: str = ""  # unique per appointment (one visit can take several)
     details: Optional[str] = None
     timestamp: Optional[str] = None  # when the rep took this appointment
     status: str  # overdue, today, upcoming
@@ -96,32 +106,62 @@ def _customer_key(log) -> str:
     return f"id:{log.pharmacy_id}" if log.pharmacy_id else f"n:{normalize_name(log.pharmacy_name)}"
 
 
+_appointments_table_ready = False
+
+
+async def ensure_appointments_table(db: AsyncSession) -> None:
+    """Create collection_appointments on first use (idempotent), like the receipt notes."""
+    global _appointments_table_ready
+    if _appointments_table_ready:
+        return
+    conn = await db.connection()
+    await conn.run_sync(lambda c: CollectionAppointments.__table__.create(c, checkfirst=True))
+    await db.commit()
+    _appointments_table_ready = True
+
+
+def _invoice_list(raw: Optional[str]) -> List[str]:
+    import json
+
+    try:
+        out = json.loads(raw) if raw else []
+    except ValueError:
+        return []
+    return [str(i).strip() for i in out if str(i).strip()] if isinstance(out, list) else []
+
+
 async def _resolve_appointments(db: AsyncSession, logs: List[Activity_logs]) -> List[dict]:
     """The open appointments among `logs` (every appointment of the customers in scope, any
-    date): [{"log", "number", "previous_dates"}], one per customer, the latest one."""
+    date): [{"log", "date", "invoices", "key", "number", "previous_dates", ...}], those of each
+    customer's latest visit that are still open."""
     if not logs:
         return []
+    await ensure_appointments_table(db)
 
-    # who owes something now, and when each customer last paid (non-cancelled payments)
-    owing = {
-        normalize_name(name)
-        for (name,) in (
-            await db.execute(select(Debts.customer_name).where(Debts.remaining_amount > 0.005).distinct())
-        ).all()
-        if name
-    }
-    last_paid: Dict[str, datetime] = {}
+    # who owes something now, which invoices are still open, and every payment of each customer
+    # (non-cancelled) with the invoices it went to
+    owing: set = set()
+    open_invoices: set = set()  # (customer key, invoice number)
+    for name, invoice in (
+        await db.execute(select(Debts.customer_name, Debts.invoice_number).where(Debts.remaining_amount > 0.005))
+    ).all():
+        if name:
+            owing.add(normalize_name(name))
+            if invoice:
+                open_invoices.add((normalize_name(name), str(invoice).strip()))
+    payments: Dict[str, Dict[int, list]] = {}  # key -> payment id -> [created_at, {invoices}]
     pay_rows = await db.execute(
-        select(Payments.customer_name, func.max(Payments.created_at))
+        select(Payments.id, Payments.customer_name, Payments.created_at, Debts.invoice_number)
+        .outerjoin(PaymentDetails, PaymentDetails.payment_id == Payments.id)
+        .outerjoin(Debts, Debts.id == PaymentDetails.debt_id)
         .where(or_(Payments.status.is_(None), Payments.status != "canceled"))
-        .group_by(Payments.customer_name)
     )
-    for name, created in pay_rows.all():
+    for pid, name, created, invoice in pay_rows.all():
         if not name or created is None:
             continue
-        key = normalize_name(name)
-        if key not in last_paid or _as_utc(created) > _as_utc(last_paid[key]):
-            last_paid[key] = created
+        entry = payments.setdefault(normalize_name(name), {}).setdefault(pid, [_as_utc(created), set()])
+        if invoice:
+            entry[1].add(str(invoice).strip())
 
     # Payments and debts are often saved under the customer record that carries the area
     # suffix ("صيدلية X زيونه") while the appointment was logged on the same pharmacy without
@@ -148,6 +188,16 @@ async def _resolve_appointments(db: AsyncSession, logs: List[Activity_logs]) -> 
     groups: Dict[str, List[Activity_logs]] = {}
     for log in logs:
         groups.setdefault(_customer_key(log), []).append(log)
+    latest_ids = [max(g, key=lambda l: (l.timestamp is not None, _as_utc(l.timestamp), l.id)).id for g in groups.values()]
+    taken: Dict[int, list] = {}
+    for row in (
+        await db.execute(
+            select(CollectionAppointments)
+            .where(CollectionAppointments.log_id.in_(latest_ids))
+            .order_by(CollectionAppointments.collection_date, CollectionAppointments.id)
+        )
+    ).scalars():
+        taken.setdefault(row.log_id, []).append((row.collection_date, _invoice_list(row.invoices)))
 
     resolved: List[dict] = []
     for group in groups.values():
@@ -156,40 +206,67 @@ async def _resolve_appointments(db: AsyncSession, logs: List[Activity_logs]) -> 
         keys = name_keys(latest)
         if not any(k in owing for k in keys):
             continue  # nothing left to collect from this customer
-        paid_times = [_as_utc(last_paid[k]) for k in keys if k in last_paid]
-        paid_at = max(paid_times) if paid_times else None
-        if paid_at is not None and latest.timestamp is not None and paid_at > _as_utc(latest.timestamp):
-            continue  # paid after the latest appointment was taken
-        # the chain: the appointments taken since the customer last paid
+        pays = {}
+        for k in keys:
+            pays.update(payments.get(k, {}))
+        paid_at = max((p[0] for p in pays.values()), default=None)
+        appts = taken.get(latest.id) or [(latest.collection_date, [])]
+        tied = {i for _, inv in appts for i in inv}
+        taken_at = _as_utc(latest.timestamp)
+        # payments after the visit, apart from those that only went to the invoices it tied
+        untied_payments = sum(
+            1 for created, inv in pays.values()
+            if taken_at is not None and created > taken_at and not (inv and inv <= tied)
+        )
+        open_appts = []
+        for d, inv in appts:
+            if d is None:
+                continue
+            if inv:
+                if any((k, i) in open_invoices for k in keys for i in inv):
+                    open_appts.append((d, inv))
+            elif untied_payments > 0:
+                untied_payments -= 1  # this payment ends this (the nearest) untied appointment
+            else:
+                open_appts.append((d, inv))
+        if not open_appts:
+            continue
+        # the chain: the visits since the customer last paid
         chain = [l for l in group if paid_at is None or l.timestamp is None or _as_utc(l.timestamp) > paid_at]
+        if not chain:
+            chain = [latest]
         gap = None
         if len(chain) > 1 and chain[-2].collection_date and latest.timestamp is not None:
             gap = (_local_day(latest.timestamp) - chain[-2].collection_date).days
-        resolved.append(
-            {
-                "log": latest,
-                "keys": keys,
-                "gap": gap,
-                "number": len(chain),
-                "previous_dates": [l.collection_date.isoformat() for l in chain[:-1] if l.collection_date],
-                "chain": chain,
-            }
-        )
+        for n, (d, inv) in enumerate(open_appts):
+            resolved.append(
+                {
+                    "log": latest,
+                    "date": d,
+                    "invoices": inv,
+                    "key": f"{latest.id}-{d.isoformat()}",
+                    "keys": keys,
+                    "gap": gap,
+                    "number": len(chain),
+                    "previous_dates": [l.collection_date.isoformat() for l in chain[:-1] if l.collection_date],
+                    "chain": chain,
+                }
+            )
     return resolved
 
 
-async def _visits_on_due_dates(db: AsyncSession, resolved: List[dict], today: date) -> Dict[int, Optional[datetime]]:
+async def _visits_on_due_dates(db: AsyncSession, resolved: List[dict], today: date) -> Dict[str, Optional[datetime]]:
     """For each open appointment whose day has come: the time of the latest visit the customer
     got that day (any pharmacy visit logged for it, apart from the appointment's own record),
     or None when nobody visited. Appointments of future days are left out."""
-    due = [r for r in resolved if r["log"].collection_date and r["log"].collection_date <= today]
+    due = [r for r in resolved if r["date"] <= today]
     if not due:
         return {}
     # A customer can sit in the app twice ("صيدلية X" and "صيدلية X زيونه"), so a visit counts
     # when it was logged on the same pharmacy record OR under any of the customer's names.
     ids = {r["log"].pharmacy_id for r in due if r["log"].pharmacy_id}
     names = {k for r in due for k in r["keys"] if k}
-    first = min(r["log"].collection_date for r in due) - timedelta(days=1)
+    first = min(r["date"] for r in due) - timedelta(days=1)
     conds = []
     if ids:
         conds.append(Activity_logs.pharmacy_id.in_(ids))
@@ -220,9 +297,9 @@ async def _visits_on_due_dates(db: AsyncSession, resolved: List[dict], today: da
         for k in r["keys"]:
             candidates += by_name.get(k, [])
         same_day = {
-            vid: ts for vid, ts in candidates if vid != log.id and _local_day(ts) == log.collection_date
+            vid: ts for vid, ts in candidates if vid != log.id and _local_day(ts) == r["date"]
         }
-        out[log.id] = max(same_day.values(), key=_as_utc) if same_day else None
+        out[r["key"]] = max(same_day.values(), key=_as_utc) if same_day else None
     return out
 
 
@@ -269,19 +346,19 @@ async def _open_appointments(db: AsyncSession, current_user: UserResponse, last_
     """Open appointments due on or before `last_day`, with their extras, ordered by date."""
     logs = await _scoped_appointment_logs(db, current_user)
     resolved = await _resolve_appointments(db, logs)
-    resolved = [r for r in resolved if r["log"].collection_date <= last_day]
+    resolved = [r for r in resolved if r["date"] <= last_day]
     if user_id:
         resolved = [r for r in resolved if r["log"].user_id == user_id]
-    resolved.sort(key=lambda r: (r["log"].collection_date, r["log"].id))
+    resolved.sort(key=lambda r: (r["date"], r["log"].id))
     today = date.today()
     visited_at = await _visits_on_due_dates(db, resolved, today)
     reps = await _rep_names(db, {l.user_id for r in resolved for l in r.get("chain", [r["log"]])})
     for r in resolved:
         log = r["log"]
-        due_has_come = log.collection_date <= today
-        r["visit_at"] = visited_at.get(log.id)
+        due_has_come = r["date"] <= today
+        r["visit_at"] = visited_at.get(r["key"])
         r["visited"] = (r["visit_at"] is not None) if due_has_come else None
-        r["missed"] = bool(log.collection_date < today and r["visit_at"] is None)
+        r["missed"] = bool(r["date"] < today and r["visit_at"] is None)
         r["rep_name"] = reps.get(log.user_id)
         chain = r.get("chain") or [log]
         r["history"] = [
@@ -313,7 +390,7 @@ async def get_upcoming_collections(
     upcoming_count = 0
 
     for r in resolved:
-        log, col_date = r["log"], r["log"].collection_date
+        log, col_date = r["log"], r["date"]
         if col_date < today:
             status = "overdue"
             overdue_count += 1
@@ -332,6 +409,8 @@ async def get_upcoming_collections(
                 pharmacy_id=log.pharmacy_id,
                 pharmacy_name=log.pharmacy_name,
                 collection_date=col_date.isoformat(),
+                invoices=r["invoices"],
+                key=r["key"],
                 details=log.details,
                 timestamp=log.timestamp.isoformat() if log.timestamp else None,
                 status=status,
@@ -370,7 +449,7 @@ async def get_collection_notifications(
 
     notifications = []
     for r in resolved:
-        log, col_date = r["log"], r["log"].collection_date
+        log, col_date = r["log"], r["date"]
         if col_date < today:
             notif_type = "overdue"
             message = f"موعد استحصال متأخر: {log.pharmacy_name or 'صيدلية'}"
@@ -380,6 +459,8 @@ async def get_collection_notifications(
         else:
             notif_type = "tomorrow"
             message = f"موعد استحصال غداً: {log.pharmacy_name or 'صيدلية'}"
+        if r["invoices"]:
+            message += " — " + ("قائمة " if len(r["invoices"]) == 1 else "قوائم ") + "، ".join(r["invoices"])
         if r["number"] > 1:
             message += f" (موعد رقم {r['number']})"
         if r["missed"]:
@@ -387,6 +468,8 @@ async def get_collection_notifications(
 
         notifications.append({
             "id": log.id,
+            "key": r["key"],
+            "invoices": r["invoices"],
             "type": notif_type,
             "message": message,
             "pharmacy_name": log.pharmacy_name,
