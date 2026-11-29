@@ -20,6 +20,7 @@ from models.debts import Debts
 from models.payments import Payments
 from models.payment_details import PaymentDetails
 from models.payment_handovers import PaymentHandovers
+from models.payment_images import PaymentImages
 from models.payment_receipt_notes import PaymentReceiptNotes
 from schemas.auth import UserResponse
 from services.debts import DebtsService
@@ -102,6 +103,7 @@ class PaymentResponse(BaseModel):
     handed_over_at: Optional[datetime] = None
     handed_over_by: Optional[str] = None
     applied_invoices: List[str] = []
+    images_count: int = 0  # the photos attached (the payment_images rows + the older single receipt photo)
 
     class Config:
         from_attributes = True
@@ -781,6 +783,8 @@ async def process_payment(
     """
     # Recording a payment is its own permission (it was open to any logged-in account)
     await require_feature(db, current_user, "debts_payments")
+    if (data.discount or 0) < 0 or (data.returns_amount or 0) < 0:
+        raise HTTPException(status_code=400, detail="الخصم والمرتجعات لا يمكن أن تكون بالسالب")
 
     # The note for the customer's receipt lives in its own table (created on first
     # use). Make sure it exists before anything is written: creating it commits.
@@ -979,6 +983,9 @@ async def list_payments(
         by_payment = {pid: note for pid, note in notes.all()}
         for p in items:
             p.receipt_notes = by_payment.get(p.id)
+        counts = await _images_count(db, [p.id for p in items])
+        for p in items:
+            p.images_count = counts.get(p.id, 0) + (1 if p.receipt_image else 0)  # + the older single photo
 
     return {"items": items, "total": total, "skip": skip, "limit": limit}
 
@@ -1258,6 +1265,110 @@ async def upload_receipt_image(
 
     logger.info(f"Receipt image saved for payment {payment_id}")
     return {"success": True}
+
+
+MAX_PAYMENT_IMAGES = 10
+_payment_images_table_ready = False
+
+
+async def _ensure_payment_images_table(db: AsyncSession) -> None:
+    """Create the payment photos table on first use (idempotent), like the receipt notes."""
+    global _payment_images_table_ready
+    if _payment_images_table_ready:
+        return
+    conn = await db.connection()
+    await conn.run_sync(lambda c: PaymentImages.__table__.create(c, checkfirst=True))
+    await db.commit()
+    _payment_images_table_ready = True
+
+
+async def _images_count(db: AsyncSession, payment_ids: List[int]) -> dict:
+    from sqlalchemy import select
+
+    if not payment_ids:
+        return {}
+    await _ensure_payment_images_table(db)
+    rows = await db.execute(
+        select(PaymentImages.payment_id, func.count(PaymentImages.id))
+        .where(PaymentImages.payment_id.in_(payment_ids))
+        .group_by(PaymentImages.payment_id)
+    )
+    return {pid: n for pid, n in rows.all()}
+
+
+async def _visible_payment(db: AsyncSession, current_user: UserResponse, payment_id: int) -> Payments:
+    """A payment of one of the caller's customers (the payments list's scope)."""
+    from sqlalchemy import select
+
+    payment = (await db.execute(select(Payments).where(Payments.id == payment_id))).scalar_one_or_none()
+    if not payment:
+        raise HTTPException(status_code=404, detail="الدفعة غير موجودة")
+    scoped = await _visible_customer_names(db, current_user)
+    if scoped is not None and normalize_name(payment.customer_name) not in scoped:
+        raise HTTPException(status_code=403, detail="هذه الدفعة خارج نطاق صلاحياتك")
+    return payment
+
+
+class PaymentImageUpload(BaseModel):
+    image_base64: str
+
+
+@router.post("/payments/{payment_id}/images")
+async def add_payment_image(
+    payment_id: int,
+    data: PaymentImageUpload,
+    db: AsyncSession = Depends(get_db),
+    current_user: UserResponse = Depends(get_current_user),
+):
+    """Attach one more photo to a payment (several are allowed). A rep adds to the
+    payments he recorded; other roles to any payment they can see."""
+    from sqlalchemy import select
+
+    image = (data.image_base64 or "").strip()
+    if not image.startswith("data:image/"):
+        raise HTTPException(status_code=400, detail="الصورة مطلوبة")
+    if len(image) > MAX_RECEIPT_IMAGE_CHARS:
+        raise HTTPException(status_code=400, detail="حجم الصورة كبير جداً")
+    await _ensure_payment_images_table(db)
+    payment = await _visible_payment(db, current_user, payment_id)
+    if payment.status == "canceled":
+        raise HTTPException(status_code=400, detail="الدفعة ملغاة")
+    if await resolve_user_role(db, current_user) == "rep" and payment.user_id != str(current_user.id):
+        raise HTTPException(status_code=403, detail="تضيف صور للدفعات الي سجلتها إنت بس")
+    have = (await db.execute(
+        select(func.count(PaymentImages.id)).where(PaymentImages.payment_id == payment_id)
+    )).scalar() or 0
+    if have + (1 if payment.receipt_image else 0) >= MAX_PAYMENT_IMAGES:
+        raise HTTPException(status_code=400, detail=f"أكثر شي {MAX_PAYMENT_IMAGES} صور للدفعة")
+    row = PaymentImages(payment_id=payment_id, user_id=str(current_user.id), image_base64=image)
+    db.add(row)
+    if not payment.receipt_captured_at:
+        payment.receipt_captured_at = datetime.now(timezone.utc)
+    await db.commit()
+    await db.refresh(row)
+    logger.info(f"Image {row.id} added to payment {payment_id}")
+    return {"id": row.id, "images_count": have + 1 + (1 if payment.receipt_image else 0)}
+
+
+@router.get("/payments/{payment_id}/images")
+async def list_payment_images(
+    payment_id: int,
+    db: AsyncSession = Depends(get_db),
+    current_user: UserResponse = Depends(get_current_user),
+):
+    """All the photos of a payment, the older single receipt photo first."""
+    from sqlalchemy import select
+
+    await _ensure_payment_images_table(db)
+    payment = await _visible_payment(db, current_user, payment_id)
+    out = []
+    if payment.receipt_image:
+        out.append({"id": None, "image_base64": payment.receipt_image, "created_at": payment.receipt_captured_at})
+    rows = await db.execute(
+        select(PaymentImages).where(PaymentImages.payment_id == payment_id).order_by(PaymentImages.id)
+    )
+    out += [{"id": r.id, "image_base64": r.image_base64, "created_at": r.created_at} for r in rows.scalars()]
+    return {"payment_id": payment_id, "images": out}
 
 
 @router.get("/payments/{payment_id}/receipt-image")
