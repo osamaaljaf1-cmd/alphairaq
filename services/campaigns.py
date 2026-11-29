@@ -97,9 +97,10 @@ async def campaign_reps(db: AsyncSession, c: Campaigns, ids: Optional[Iterable[i
 # ---------------------------------------------------------------- raw measures
 
 async def units_sold(db: AsyncSession, rep_ids: List[int], product_ids: List[int], s: datetime, e: datetime) -> Dict[int, float]:
+    """Pieces sold, the free bonus included (as the targets count them)."""
     out: Dict[int, float] = {}
     for rid, qty in (await db.execute(
-        select(Orders.representative_id, func.sum(Order_items.quantity)).join(Orders, Orders.id == Order_items.order_id).where(
+        select(Orders.representative_id, func.sum(Order_items.quantity + func.coalesce(Order_items.gift_qty, 0))).join(Orders, Orders.id == Order_items.order_id).where(
             Orders.representative_id.in_(rep_ids or [-1]), Orders.status.in_(COUNTED_ORDER_STATUSES),
             Order_items.product_id.in_(product_ids or [-1]), _printed >= s, _printed < e,
         ).group_by(Orders.representative_id))).all():

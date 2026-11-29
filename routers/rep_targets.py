@@ -344,7 +344,9 @@ async def get_achievement(
     products: Dict[int, ProductAchievement] = {}
     if counted_ids:
         for pid, qty, amount in (await db.execute(
-            select(Order_items.product_id, func.sum(Order_items.quantity), func.sum(Order_items.quantity * Order_items.unit_price))
+            # pieces toward the target = sold + free bonus; the amount stays the sold pieces x price
+            select(Order_items.product_id, func.sum(Order_items.quantity + func.coalesce(Order_items.gift_qty, 0)),
+                   func.sum(Order_items.quantity * Order_items.unit_price))
             .where(Order_items.order_id.in_(counted_ids))
             .group_by(Order_items.product_id)
         )).all():

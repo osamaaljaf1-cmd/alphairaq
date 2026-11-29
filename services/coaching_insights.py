@@ -134,8 +134,8 @@ async def month_achievement(db: AsyncSession, year: int, month: int) -> dict:
 
     sold: dict[tuple[int, int], float] = {}
     for rid, pid, qty in (await db.execute(
-        select(Orders.representative_id, Order_items.product_id, func.sum(Order_items.quantity))
-        .join(Orders, Orders.id == Order_items.order_id)
+        select(Orders.representative_id, Order_items.product_id, func.sum(Order_items.quantity + func.coalesce(Order_items.gift_qty, 0)))
+        .join(Orders, Orders.id == Order_items.order_id)  # the pieces toward the target count the free bonus too
         .where(Orders.status.in_(COUNTED_ORDER_STATUSES), _printed_day() >= start, _printed_day() < end)
         .group_by(Orders.representative_id, Order_items.product_id)
     )).all():

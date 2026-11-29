@@ -86,8 +86,9 @@ async def build_brief(db: AsyncSession, representative_id: int, now: datetime) -
     bought: dict[int, set[int]] = {}  # pharmacy -> products bought this month
     if order_ids:
         pharmacy_of = {r[0]: r[2] for r in sale_rows}
-        for oid, pid, qty in (await db.execute(
-            select(Order_items.order_id, Order_items.product_id, Order_items.quantity).where(Order_items.order_id.in_(order_ids))
+        for oid, pid, qty in (await db.execute(  # the pieces toward the target count the free bonus too
+            select(Order_items.order_id, Order_items.product_id, Order_items.quantity + func.coalesce(Order_items.gift_qty, 0))
+            .where(Order_items.order_id.in_(order_ids))
         )).all():
             sold[pid] = sold.get(pid, 0) + (qty or 0)
             bought.setdefault(pharmacy_of.get(oid), set()).add(pid)
