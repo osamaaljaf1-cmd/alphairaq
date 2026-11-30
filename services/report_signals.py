@@ -226,7 +226,7 @@ async def doctor_gap(db: AsyncSession, base: Snapshot, today: date, s: dict, pha
                 continue
             out.append(draft(
                 "doctor_gap", "critical" if has_deal else "warning", "doctor", did, f"{did}:{product}:{pid}",
-                f"د. {doctor} انزار {len(vs)} مرات على {name} (آخرها {local_day(vs[-1].timestamp)})"
+                f"{doctor if doctor.startswith('د') else 'د. ' + doctor} انزار {len(vs)} مرات على {name} (آخرها {local_day(vs[-1].timestamp)})"
                 f"{' بيها ديل' if has_deal else ''}، و{ph['name']} ما سحبت {name} من {first}",
                 f"تأكد من توفر {name} بـ{ph['name']} وسعرها",
                 {"doctor_id": did, "doctor_name": doctor, "pharmacy_id": pid, "pharmacy_name": ph["name"], "pharmacy_source": source,

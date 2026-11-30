@@ -177,6 +177,13 @@ async def _medical(db: AsyncSession, rep: Representatives, start: datetime, end:
             "conversion_pct": round(converted / len(ripe) * 100, 1) if ripe else None, "ripe_visits": len(ripe)}
 
 
+@router.get("/rep-options")
+async def rep_options(db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
+    """The reps an alert can be given to (the caller's scope): [{id, name, role}]."""
+    scope = await _viewer(db, current_user)
+    return [{"id": r.id, "name": r.name, "role": r.role} for r in await _reps_in_scope(db, scope, current_user)]
+
+
 @router.get("/reps")
 async def reps_report(month: Optional[str] = None, db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
     """Per rep: plan adherence, coverage, sales vs target, collected, appointments kept, Double Visit
