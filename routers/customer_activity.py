@@ -19,6 +19,8 @@ from models.pharmacies import Pharmacies
 from models.doctors import Doctors
 from models.products import Products
 from models.representatives import Representatives
+from models.order_items import Order_items
+from models.collection_appointments import CollectionAppointments
 from services.access import require_view_any
 from services.area_scope import get_customer_scope
 from services.customer_names import name_sql, normalize_name
@@ -47,9 +49,22 @@ class ActivityEvent(BaseModel):
     # visit reports: the pharmacy the doctor was visited about and the item presented
     pharmacy_name: Optional[str] = None
     item_name: Optional[str] = None
+    # a visit report: where it was written, and a debt follow-up's appointments (several dates,
+    # each for some invoices; none: the debt as a whole)
+    latitude: Optional[float] = None
+    longitude: Optional[float] = None
+    appointments: List["AppointmentOut"] = []
 
     class Config:
         from_attributes = True
+
+
+class AppointmentOut(BaseModel):
+    date: date_type
+    invoices: List[str] = []
+
+
+ActivityEvent.model_rebuild()
 
 
 class DebtSummary(BaseModel):
@@ -197,6 +212,21 @@ async def _build_timeline(
             invoice_date=d.invoice_date,
             notes=d.notes,
         ))
+    # the appointments of the debt follow-ups (one row per date); older visits have none and
+    # keep their single collection_date
+    appts: dict = {}
+    follow_ups = [l.id for l in logs if l.visit_type == "debt_follow_up"]
+    if follow_ups:
+        from routers.collections import _invoice_list, ensure_appointments_table
+
+        await ensure_appointments_table(db)
+        rows = await db.execute(
+            select(CollectionAppointments)
+            .where(CollectionAppointments.log_id.in_(follow_ups))
+            .order_by(CollectionAppointments.collection_date, CollectionAppointments.id)
+        )
+        for a in rows.scalars():
+            appts.setdefault(a.log_id, []).append(AppointmentOut(date=a.collection_date, invoices=_invoice_list(a.invoices)))
     for l in logs:
         is_appointment = l.visit_type == "debt_follow_up" and l.collection_date is not None
         events.append(ActivityEvent(
@@ -209,6 +239,11 @@ async def _build_timeline(
             collection_date=l.collection_date,
             pharmacy_name=(l.pharmacy_name or None),
             item_name=(l.item_name or None),
+            latitude=l.latitude,
+            longitude=l.longitude,
+            appointments=appts.get(l.id) or (
+                [AppointmentOut(date=l.collection_date)] if is_appointment else []
+            ),
         ))
 
     events.sort(key=_sort_key, reverse=True)
@@ -222,17 +257,112 @@ async def get_pharmacy_activity(
     current_user: UserResponse = Depends(get_current_user),
 ):
     """Chronological timeline for one pharmacy (sales, returns, payments, debts, visit reports,
-    collection appointments), with its current debt total."""
-    await require_view_any(db, current_user, ("customers",))
+    collection appointments), with its current debt total. Also the rep operations page's
+    "previous visits" of the chosen pharmacy."""
+    pharmacy = await _scoped_pharmacy(db, current_user, pharmacy_id)
+
+    events = await _build_timeline(db, pharmacy.name, pharmacy_id=pharmacy_id)
+    debt = await _debt_summary(db, pharmacy.name)
+    return CustomerActivityResponse(customer_name=pharmacy.name, debt_summary=debt, events=events)
+
+
+async def _scoped_pharmacy(db: AsyncSession, current_user: UserResponse, pharmacy_id: int) -> Pharmacies:
+    await require_view_any(db, current_user, ("customers", "pharmacy_visits"))
     result = await db.execute(select(Pharmacies).where(Pharmacies.id == pharmacy_id))
     pharmacy = result.scalar_one_or_none()
     if not pharmacy:
         raise HTTPException(status_code=404, detail="الصيدلية غير موجودة")
     await _ensure_in_scope(db, current_user, pharmacy.area_id, pharmacy.representative_id)
+    return pharmacy
 
-    events = await _build_timeline(db, pharmacy.name, pharmacy_id=pharmacy_id)
-    debt = await _debt_summary(db, pharmacy.name)
-    return CustomerActivityResponse(customer_name=pharmacy.name, debt_summary=debt, events=events)
+
+class HistoryOrderItem(BaseModel):
+    product_name: str
+    quantity: int
+    gift_qty: int = 0
+    unit_price: float
+    has_deal: bool = False
+
+
+class HistoryOrder(BaseModel):
+    id: int
+    status: str
+    total_amount: Optional[float] = None
+    bonus_total: Optional[float] = None
+    notes: Optional[str] = None
+    rep_name: Optional[str] = None
+    doctor_name: Optional[str] = None
+    created_at: Optional[datetime] = None
+    manager_approved_at: Optional[datetime] = None
+    manager_approved_by: Optional[str] = None
+    accounting_approved_at: Optional[datetime] = None
+    accounting_approved_by: Optional[str] = None
+    printed_at: Optional[datetime] = None
+    printed_by: Optional[str] = None
+    delivered_at: Optional[datetime] = None
+    delivered_by: Optional[str] = None
+    items: List[HistoryOrderItem] = []
+
+
+@router.get("/pharmacy/{pharmacy_id}/orders/{order_id}", response_model=HistoryOrder)
+async def get_pharmacy_order(
+    pharmacy_id: int,
+    order_id: int,
+    db: AsyncSession = Depends(get_db),
+    current_user: UserResponse = Depends(get_current_user),
+):
+    """One order of the pharmacy, with its items: the details of a sale in its timeline (the
+    caller may see the pharmacy, so its orders, whoever wrote them)."""
+    await _scoped_pharmacy(db, current_user, pharmacy_id)
+    order = (
+        await db.execute(select(Orders).where(Orders.id == order_id, Orders.pharmacy_id == pharmacy_id))
+    ).scalar_one_or_none()
+    if not order:
+        raise HTTPException(status_code=404, detail="الطلبية غير موجودة")
+    rows = (
+        await db.execute(
+            select(Order_items, Products.name)
+            .outerjoin(Products, Products.id == Order_items.product_id)
+            .where(Order_items.order_id == order.id)
+            .order_by(Order_items.id)
+        )
+    ).all()
+    rep_name = None
+    if order.representative_id:
+        rep_name = (
+            await db.execute(select(Representatives.name).where(Representatives.id == order.representative_id))
+        ).scalar_one_or_none()
+    doctor_name = None
+    if order.doctor_id:
+        doctor_name = (await db.execute(select(Doctors.name).where(Doctors.id == order.doctor_id))).scalar_one_or_none()
+    return HistoryOrder(
+        id=order.id,
+        status=order.status,
+        total_amount=order.total_amount,
+        bonus_total=order.bonus_total,
+        notes=order.notes,
+        rep_name=rep_name,
+        doctor_name=doctor_name,
+        created_at=order.created_at,
+        manager_approved_at=order.manager_approved_at,
+        manager_approved_by=order.manager_approved_by,
+        accounting_approved_at=order.accounting_approved_at,
+        accounting_approved_by=order.accounting_approved_by,
+        printed_at=order.printed_at,
+        printed_by=order.printed_by,
+        delivered_at=order.delivered_at,
+        delivered_by=order.delivered_by,
+        items=[
+            HistoryOrderItem(
+                product_name=name or f"صنف #{it.product_id}",
+                quantity=it.quantity or 0,
+                gift_qty=it.gift_qty or 0,
+                unit_price=it.unit_price or 0,
+                has_deal=bool(it.has_deal),
+            )
+            for it, name in rows
+        ],
+    )
 
 
 @router.get("/doctor/{doctor_id}", response_model=CustomerActivityResponse)
