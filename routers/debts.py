@@ -881,6 +881,10 @@ async def process_payment(
     await db.refresh(payment)
 
     logger.info(f"Payment {payment.id} processed: {total_selected} - {data.discount} - {data.returns_amount} = {net_received}")
+    # the smart alerts this payment may answer (buys without paying, postponing) close now
+    from services.report_engine import refresh_customer_alerts
+
+    await refresh_customer_alerts(db, payment.customer_name)
     return payment
 
 
@@ -935,6 +939,9 @@ async def cancel_payment(
     await db.refresh(payment)
 
     logger.info(f"Payment {payment_id} canceled by {payment.canceled_by}")
+    from services.report_engine import refresh_customer_alerts
+
+    await refresh_customer_alerts(db, payment.customer_name)
     return payment
 
 

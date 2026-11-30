@@ -35,8 +35,9 @@ from services.customer_classification import classify, overdue_by_pharmacy, phar
 from services.customer_names import normalize_name
 from services.cycle_plan import day_start_utc, local_day, required_per_month, reorder_due, rep_visits, territory_accounts, territory_card
 
-REASONS = ("collection", "at_risk", "reorder", "linked", "overdue", "cycle", "postponed", "replacement", "manual")
-PRIORITY = {"collection": 1, "at_risk": 2, "reorder": 3, "linked": 3, "overdue": 4, "cycle": 5, "postponed": 2, "replacement": 2, "manual": 6}
+REASONS = ("collection", "at_risk", "reorder", "linked", "overdue", "cycle", "postponed", "replacement", "manual", "alert")
+# "alert": a smart-reports alert a manager turned into a call (routers/reports.py)
+PRIORITY = {"collection": 1, "at_risk": 2, "reorder": 3, "linked": 3, "overdue": 4, "cycle": 5, "postponed": 2, "replacement": 2, "manual": 6, "alert": 2}
 
 
 def shifts_for(kind: str) -> tuple:

@@ -372,6 +372,10 @@ async def update_orderss_batch(
             result = await service.update(item.id, update_dict, user_id=str(current_user.id))
             if result:
                 results.append(result)
+                if update_dict.get("status") == "printed":
+                    from services.report_engine import refresh_pharmacy_alerts
+
+                    await refresh_pharmacy_alerts(db, result.pharmacy_id)
         
         logger.info(f"Batch updated {len(results)} orderss successfully")
         return results
@@ -408,6 +412,10 @@ async def update_orders(
         if not result:
             logger.warning(f"Orders with id {id} not found for update")
             raise HTTPException(status_code=404, detail="Orders not found")
+        if update_dict.get("status") == "printed":  # a sale now: the pharmacy's smart alerts may close
+            from services.report_engine import refresh_pharmacy_alerts
+
+            await refresh_pharmacy_alerts(db, result.pharmacy_id)
         
         logger.info(f"Orders {id} updated successfully")
         return result

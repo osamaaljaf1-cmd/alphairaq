@@ -92,8 +92,21 @@ async def lifespan(app: FastAPI):
     await _seed_permissions_at_startup(logger)
     # MODULE_STARTUP_END
 
+    # smart reports: the alerts are recomputed every few hours (services/report_engine.py)
+    import asyncio
+    import os
+
+    from core.database import db_manager
+    from services.report_engine import loop as report_loop
+
+    report_task = None
+    if os.environ.get("SMART_REPORTS_JOB", "1") != "0" and db_manager.async_session_maker is not None:
+        report_task = asyncio.create_task(report_loop(db_manager.async_session_maker))
+
     logger.info("=== Application startup completed successfully ===")
     yield
+    if report_task is not None:
+        report_task.cancel()
     # MODULE_SHUTDOWN_START
     await close_database()
     # MODULE_SHUTDOWN_END

@@ -45,8 +45,11 @@ manager can turn the suggestion into a task in the rep's daily plan.
 - **Shape:** alerts first (dashboard), details on the Reports page; readings, suggestions, and tasks.
 - **Tasks:** they go into the rep's **Cycle Plan daily plan** as a required call (option A). They
   close by themselves and count in plan adherence.
-- **Doctor–pharmacy gap:** watch only the **pharmacy written in the doctor visit report**, not every
+- **Doctor–pharmacy gap:** watch the **pharmacy written in the doctor visit report**, not every
   pharmacy of the doctor's area.
+  - Your call (the owner said «نفذ» without picking): also watch the pharmacies linked to the doctor
+    in `doctor_pharmacy_links`, which the medical rep or the manager set.
+  - The alert says whether the pharmacy came from the report or from the link.
 - **Engine:** approach 3 (below). Periodic computation feeds the dashboard, the reports and the tasks.
   The order-screen warnings are computed live for that one pharmacy, and a payment or an order closes
   the alerts it answers right away.
