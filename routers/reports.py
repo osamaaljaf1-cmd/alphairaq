@@ -461,6 +461,7 @@ async def flags(pharmacy_id: int, db: AsyncSession = Depends(get_db), current_us
 class TaskIn(BaseModel):
     rep_id: Optional[int] = None
     day: Optional[date] = Field(None, alias="date")
+    note: Optional[str] = Field(None, max_length=300)  # the sender's optional note to the rep
 
     model_config = {"populate_by_name": True}
 
@@ -496,6 +497,8 @@ async def make_task(alert_id: int, data: TaskIn, db: AsyncSession = Depends(get_
     if day < engine.today_baghdad():
         raise HTTPException(status_code=400, detail="التاريخ فات")
     d = json.loads(a.data or "{}")
+    memo = (data.note or "").strip()
+    text = (f"ملاحظة: {memo} — " if memo else "") + a.reading
     if rep.role == "scientific" and a.kind == "doctor_gap":
         kind, customer, shift = "doctor", a.subject_id, "morning"
     elif a.kind == "doctor_gap":
@@ -511,7 +514,7 @@ async def make_task(alert_id: int, data: TaskIn, db: AsyncSession = Depends(get_
         tags = [t for t in (existing.tags or "").split(",") if t]
         if "alert" not in tags:
             existing.tags = ",".join(tags + ["alert"])
-        existing.note = (existing.note + " — " if existing.note else "") + a.reading[:300]
+        existing.note = ((existing.note + " — " if existing.note else "") + text)[:800]
         item = existing
     else:
         started = await day_started(db, rep.id, rep.user_id, day)
@@ -519,12 +522,23 @@ async def make_task(alert_id: int, data: TaskIn, db: AsyncSession = Depends(get_
             Cycle_day_items.representative_id == rep.id, Cycle_day_items.plan_date == day.isoformat()))).scalar() or 0
         item = Cycle_day_items(
             representative_id=rep.id, plan_date=day.isoformat(), kind=kind, customer_id=customer, shift=shift,
-            reason="alert", tags="alert", note=a.reading[:500], planned=started is None, backup=False, status="open",
+            reason="alert", tags="alert", note=text[:800], planned=started is None, backup=False, status="open",
             amount=d.get("remaining") if a.kind in ("postponing", "buying_not_paying") else None,
             need_by=d.get("need_by"), sort_order=order + 1, added_by=str(current_user.id), added_at=datetime.now(timezone.utc))
         db.add(item)
     await db.flush()
     a.status, a.task_item_id, a.task_date, a.rep_id = "tasked", item.id, day.isoformat(), rep.id
+    if rep.user_id:  # the rep hears of it in the bell; order_id carries the plan day as YYYYMMDD
+        from models.order_deliveries import OrderEvents
+
+        model = Doctors if kind == "doctor" else Pharmacies
+        who = (await db.execute(select(model.name).where(model.id == customer))).scalar() or ""
+        lines = [f"Task جديد{' من ' + current_user.name if current_user.name else ''}: زيارة {who} يوم {day.isoformat()}",
+                 a.reading[:200]]
+        if memo:
+            lines.append(f"ملاحظة: {memo}")
+        db.add(OrderEvents(target_user_id=str(rep.user_id), kind="alert_task", order_id=int(day.strftime("%Y%m%d")),
+                           pharmacy_id=customer if kind == "pharmacy" else None, pharmacy_name=who, message=chr(10).join(lines)))
     await db.commit()
     return {"alert_id": a.id, "task_item_id": item.id, "date": day.isoformat(), "rep_id": rep.id, "rep_name": rep.name,
             "planned": bool(item.planned)}
