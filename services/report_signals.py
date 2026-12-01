@@ -73,6 +73,7 @@ class Snapshot:
         self.lines: List[tuple] = []  # (pharmacy_id, product_id, day, units, value, order_id)
         self.order_days: Dict[int, List[tuple]] = {}  # pharmacy -> [(day, value)] counted orders
         self.on_way: set = set()  # (pharmacy, product) in an order not printed yet
+        self.orders: Dict[int, dict] = {}  # order id -> {pharmacy, day, total, bonus}
 
     @classmethod
     async def load(cls, db: AsyncSession, today: date, history_days: int, pharmacy_ids: Optional[Iterable[int]] = None) -> "Snapshot":
@@ -88,16 +89,19 @@ class Snapshot:
         b.products = dict((await db.execute(select(Products.id, Products.name))).all())
         printed = func.coalesce(Orders.printed_at, Orders.created_at)
         oq = (select(Orders.id, Orders.pharmacy_id, printed, Orders.total_amount, Order_items.product_id,
-                     Order_items.quantity, Order_items.gift_qty, Order_items.unit_price)
+                     Order_items.quantity, Order_items.gift_qty, Order_items.unit_price, Orders.bonus_total)
               .join(Order_items, Order_items.order_id == Orders.id)
               .where(Orders.status.in_(COUNTED_ORDER_STATUSES), printed >= day_start_utc(today - timedelta(days=history_days))))
         if ids is not None:
             oq = oq.where(Orders.pharmacy_id.in_(ids or {-1}))
         seen_orders = set()
-        for oid, pid, at, total, product, qty, gift, price in (await db.execute(oq)).all():
+        for oid, pid, at, total, product, qty, gift, price, bonus in (await db.execute(oq)).all():
             d = local_day(at)
             if d is None or pid is None:
                 continue
+            o = b.orders.setdefault(oid, {"pharmacy": pid, "day": d, "total": float(total or 0), "bonus": bool(bonus and bonus > 0)})
+            if gift and gift > 0:
+                o["bonus"] = True
             b.lines.append((pid, product, d, float(qty or 0) + float(gift or 0), float(qty or 0) * float(price or 0), oid))
             if oid not in seen_orders:
                 seen_orders.add(oid)
@@ -110,12 +114,45 @@ class Snapshot:
 
 # ---------------------------------------------------------------- 1. order rhythm
 
+async def open_order_appointments(db: AsyncSession, pharmacy_ids: Iterable[int]) -> Dict[int, dict]:
+    """The latest «موعد الطلبية» of each pharmacy with no order after it: {pharmacy: {date, at, rep_id, log_id}}."""
+    from models.smart_alerts import OrderAppointments
+    from services.report_engine import ensure_tables
+
+    ids = list(pharmacy_ids)
+    if not ids:
+        return {}
+    await ensure_tables(db)  # the Cycle Plan may ask before the job ever ran
+    latest: Dict[int, OrderAppointments] = {}
+    for a in (await db.execute(select(OrderAppointments).where(OrderAppointments.pharmacy_id.in_(ids)))).scalars().all():
+        if a.pharmacy_id not in latest or _as_utc(a.created_at) > _as_utc(latest[a.pharmacy_id].created_at):
+            latest[a.pharmacy_id] = a
+    if not latest:
+        return {}
+    ordered: Dict[int, datetime] = {}
+    for pid, at in (await db.execute(select(Orders.pharmacy_id, func.max(Orders.created_at)).where(
+            Orders.pharmacy_id.in_(list(latest)), Orders.status.notin_(("rejected", "refused", "canceled", "cancelled")))
+            .group_by(Orders.pharmacy_id))).all():
+        ordered[pid] = _as_utc(at)
+    out = {}
+    for pid, a in latest.items():
+        if ordered.get(pid) is not None and ordered[pid] > _as_utc(a.created_at):
+            continue  # it ordered after the promise
+        out[pid] = {"date": date.fromisoformat(a.order_date), "at": _as_utc(a.created_at), "rep_id": a.rep_id, "log_id": a.log_id}
+    return out
+
+
 async def order_rhythm(db: AsyncSession, base: Snapshot, today: date, s: dict) -> List[dict]:
+    """One reorder alert per pharmacy with its late products (the regular ones from the order rhythm,
+    and those its shelf says run out), held while it gave the rep a later order date; other_source
+    per product; order_promise when that date passed without an order."""
     from services.shelf_consumption import consumption
 
     out: List[dict] = []
     pids = [p for p, ph in base.pharmacies.items() if ph["type"] == "pharmacy"]
     shelf = await consumption(db, pids, lead_days=int(s["lead_days"])) if pids else {}
+    promised = await open_order_appointments(db, pids)
+    late: Dict[int, list] = {}
     shelf_known = set()
     for pid, products in shelf.items():
         ph = base.pharmacies.get(pid)
@@ -124,17 +161,16 @@ async def order_rhythm(db: AsyncSession, base: Snapshot, today: date, s: dict) -
         for p in products:
             shelf_known.add((pid, p["product_id"]))
             name = p.get("name") or base.products.get(p["product_id"]) or "مادة"
-            common = dict(product_id=p["product_id"], area_id=ph["area_id"], rep_id=ph["rep_id"])
             if p.get("other_source"):
                 out.append(draft("other_source", "critical", "pharmacy", pid, f"{pid}:{p['product_id']}",
                                  f"{ph['name']}: الرف زاد أكثر من الي وصلها منا من {name} — اشترت من مصدر ثاني",
-                                 f"تأكد من سعر {name} وتوفرها عدنا، وشوف منو يجهزها", {"source": "shelf", **_shelf_numbers(p)}, **common))
+                                 f"تأكد من سعر {name} وتوفرها عدنا، وشوف منو يجهزها", {"source": "shelf", **_shelf_numbers(p)},
+                                 product_id=p["product_id"], area_id=ph["area_id"], rep_id=ph["rep_id"]))
             elif p.get("need_by") and p["need_by"] <= today.isoformat() and (pid, p["product_id"]) not in base.on_way:
-                out.append(draft("reorder", "warning", "pharmacy", pid, f"{pid}:{p['product_id']}",
-                                 f"{ph['name']}: {name} تخلص بحدود {_runs_out(today, p)} (تصرف {p['rate_per_day']} باليوم، باقي {p['stock_now']})",
-                                 f"زيارة لأخذ طلبية {name} قبل ما تخلص", {"source": "shelf", **_shelf_numbers(p)}, **common))
+                late.setdefault(pid, []).append({"product_id": p["product_id"], "name": name, "source": "shelf",
+                                                 "text": f"{name} تخلص بالرف بحدود {_runs_out(today, p)}", **_shelf_numbers(p)})
 
-    min_orders, slack = int(s["reorder_min_orders"]), float(s["reorder_slack"])
+    min_orders, slack, cv_max = int(s["reorder_min_orders"]), float(s["reorder_slack"]), float(s["reorder_regular_cv"])
     since = today - timedelta(days=int(s["reorder_history_days"]))
     days: Dict[tuple, Dict[date, float]] = {}
     for pid, product, d, units, value, _ in base.lines:
@@ -149,19 +185,47 @@ async def order_rhythm(db: AsyncSession, base: Snapshot, today: date, s: dict) -
         ds = sorted(by_day)
         if len(ds) < min_orders or (pid, product) in base.on_way:
             continue
-        interval = sum((b - a).days for a, b in zip(ds, ds[1:])) / (len(ds) - 1)
-        gone = (today - ds[-1]).days
-        if interval <= 0 or gone <= interval * slack:
+        gaps = [(y - x_).days for x_, y in zip(ds, ds[1:])]
+        interval = sum(gaps) / len(gaps)
+        if interval <= 0:
             continue
-        ph = base.pharmacies[pid]
+        spread = (sum((g - interval) ** 2 for g in gaps) / len(gaps)) ** 0.5 / interval
+        if spread > cv_max:
+            continue  # not a regular buy: its gaps vary too much to expect a date
+        gone = (today - ds[-1]).days
+        if gone < interval * slack:
+            continue
         name = base.products.get(product) or "مادة"
-        avg_value = sum(by_day.values()) / len(by_day)
-        out.append(draft("reorder", "warning", "pharmacy", pid, f"{pid}:{product}",
-                         f"{ph['name']} جانت تطلب {name} كل {round(interval)} يوم، صارلها {gone} يوم ما طلبت",
-                         f"زيارة متابعة لـ{ph['name']} وأخذ طلبية {name}",
-                         {"source": "cadence", "usual_interval": round(interval, 1), "days_since": gone,
-                          "last_order": ds[-1].isoformat(), "orders": len(ds), "avg_value": round(avg_value)},
-                         product_id=product, area_id=ph["area_id"], rep_id=ph["rep_id"], amount=round(avg_value)))
+        late.setdefault(pid, []).append({"product_id": product, "name": name, "source": "cadence",
+                                         "usual_interval": round(interval, 1), "days_since": gone, "last_order": ds[-1].isoformat(),
+                                         "due": (ds[-1] + timedelta(days=round(interval * slack))).isoformat(),
+                                         "avg_value": round(sum(by_day.values()) / len(by_day)),
+                                         "text": f"{name} كل {round(interval)} يوم، صارلها {gone}"})
+
+    for pid, items in late.items():
+        ph = base.pharmacies[pid]
+        held = promised.get(pid)
+        if held and held["date"] >= today:
+            continue  # the pharmacy gave a later date: wait for it
+        items.sort(key=lambda i: -(i.get("avg_value") or 0))
+        value = sum(i.get("avg_value") or 0 for i in items)
+        out.append(draft("reorder", "warning", "pharmacy", pid, str(pid),
+                         f"{ph['name']}: فات موعد طلب {len(items)} {'مادة' if len(items) == 1 else 'مواد'} — " + "، ".join(i["text"] for i in items[:4])
+                         + ("…" if len(items) > 4 else ""),
+                         f"زيارة لـ{ph['name']} وأخذ طلبية ({'، '.join(i['name'] for i in items[:3])})",
+                         {"products": items, "value": round(value)},
+                         product_id=items[0]["product_id"] if len(items) == 1 else None,
+                         area_id=ph["area_id"], rep_id=ph["rep_id"], amount=round(value) or None))
+
+    for pid, a in promised.items():
+        ph = base.pharmacies.get(pid)
+        if not ph or a["date"] >= today:
+            continue
+        out.append(draft("order_promise", "warning", "pharmacy", pid, str(pid),
+                         f"{ph['name']} وعدت بطلبية يوم {a['date']} وما طلبت",
+                         f"زيارة لـ{ph['name']} وسؤالها شنو السبب (سعر، توفر، منافس؟)",
+                         {"order_date": a["date"].isoformat(), "promised_at": a["at"].isoformat(), "late_days": (today - a["date"]).days},
+                         area_id=ph["area_id"], rep_id=a["rep_id"] or ph["rep_id"]))
     return out
 
 
@@ -416,4 +480,160 @@ async def area_signals(db: AsyncSession, base: Snapshot, today: date, s: dict) -
             out.append(draft("area_growth", "positive", "area", a, f"{a}:{p}",
                              f"تطور بالمنطقة: مبيعات {prod['name']} بـ{area['name']} صعدت {pct(up)} ({money(c['sales_before'])} ← {money(c['sales_now'])})",
                              None, c, product_id=p, area_id=a, amount=c["sales_now"]))
+    return out
+
+
+# ---------------------------------------------------------------- credit limit
+
+DEFAULT_CREDIT_LIMIT = 1_000_000  # the backfilled default: treated as "not set" (owner, option A)
+
+
+async def credit_limit(db: AsyncSession, base: Snapshot, today: date, s: dict) -> List[dict]:
+    limits = {pid: lim for pid, lim in (await db.execute(select(Pharmacies.id, Pharmacies.credit_limit).where(
+        Pharmacies.id.in_(list(base.pharmacies) or [-1])))).all()
+        if lim is not None and lim > 0 and abs(lim - DEFAULT_CREDIT_LIMIT) > 0.5}
+    if not limits:
+        return []
+    owed = await remaining_by_pharmacy(db, base)
+    warn = float(s["credit_warn_pct"]) / 100
+    out = []
+    for pid, lim in limits.items():
+        debt = owed.get(pid, 0.0)
+        if debt < warn * lim:
+            continue
+        ph = base.pharmacies[pid]
+        over = debt >= lim
+        out.append(draft("credit_limit", "critical" if over else "warning", "pharmacy", pid, str(pid),
+                         f"{ph['name']}: دينها {money(debt)} من سقف {money(lim)} ({pct(debt / lim * 100)})"
+                         + (" — عبرت السقف" if over else " — قربت من السقف"),
+                         "لا طلبية جديدة بالدين قبل تسديد" if over else "تحصيل قبل الطلبية الجاية",
+                         {"debt": round(debt), "limit": round(lim), "used_pct": round(debt / lim * 100, 1)},
+                         area_id=ph["area_id"], rep_id=ph["rep_id"], amount=round(debt)))
+    return out
+
+
+# ---------------------------------------------------------------- returns
+
+async def returns_rates(db: AsyncSession, base: Snapshot, today: date, s: dict) -> dict:
+    """Approved returns value / sales value over the window, per pharmacy, area and rep."""
+    from models.returns import Returns
+
+    w = int(s["returns_window_days"])
+    since = today - timedelta(days=w - 1)
+    sold_ph: Dict[int, float] = {}
+    for pid, product, d, units, value, _ in base.lines:
+        if d >= since:
+            sold_ph[pid] = sold_ph.get(pid, 0.0) + value
+    prices = {i: float(p or 0) for i, p in (await db.execute(select(Products.id, Products.price))).all()}
+    ret_ph: Dict[int, float] = {}
+    ret_rep: Dict[int, float] = {}
+    for pid, rid, product, qty in (await db.execute(select(Returns.pharmacy_id, Returns.representative_id, Returns.product_id, Returns.quantity).where(
+            Returns.status == "approved", Returns.created_at >= day_start_utc(since)))).all():
+        v = prices.get(product, 0.0) * float(qty or 0)
+        if pid in base.pharmacies:
+            ret_ph[pid] = ret_ph.get(pid, 0.0) + v
+        if rid:
+            ret_rep[rid] = ret_rep.get(rid, 0.0) + v
+    sold_rep: Dict[int, float] = {}
+    for pid, v in sold_ph.items():
+        r = base.pharmacies.get(pid, {}).get("rep_id")
+        if r:
+            sold_rep[r] = sold_rep.get(r, 0.0) + v
+    sold_area: Dict[int, float] = {}
+    ret_area: Dict[int, float] = {}
+    for pid, v in sold_ph.items():
+        a = base.pharmacies.get(pid, {}).get("area_id")
+        if a:
+            sold_area[a] = sold_area.get(a, 0.0) + v
+    for pid, v in ret_ph.items():
+        a = base.pharmacies.get(pid, {}).get("area_id")
+        if a:
+            ret_area[a] = ret_area.get(a, 0.0) + v
+    total_sold, total_ret = sum(sold_ph.values()), sum(ret_ph.values())
+
+    def table(ret, sold):
+        return {k: {"returns": round(v), "sales": round(sold.get(k, 0.0)),
+                    "rate": round(v / sold[k] * 100, 1) if sold.get(k) else None} for k, v in ret.items()}
+
+    return {"window_days": w, "company_rate": round(total_ret / total_sold * 100, 2) if total_sold else None,
+            "pharmacies": table(ret_ph, sold_ph), "areas": table(ret_area, sold_area), "reps": table(ret_rep, sold_rep)}
+
+
+async def returns_signals(db: AsyncSession, base: Snapshot, today: date, s: dict, rates: Optional[dict] = None) -> List[dict]:
+    rates = rates or await returns_rates(db, base, today, s)
+    company = rates["company_rate"]
+    if not company:
+        return []
+    ratio, min_v = float(s["returns_ratio"]), float(s["returns_min_value"])
+    area_names = dict((await db.execute(select(Areas.id, Areas.name))).all())
+    out = []
+    for pid, r in rates["pharmacies"].items():
+        if r["rate"] is not None and r["rate"] >= ratio * company and r["returns"] >= min_v:
+            ph = base.pharmacies[pid]
+            out.append(draft("returns_high", "warning", "pharmacy", pid, f"p{pid}",
+                             f"{ph['name']}: مرتجعها {pct(r['rate'])} من مشترياتها ({money(r['returns'])} د.ع) — معدل الشركة {pct(company)}",
+                             "شوف سبب المرتجع (صلاحية، تحميل زايد، جودة) قبل الطلبية الجاية", {**r, "company_rate": company},
+                             area_id=ph["area_id"], rep_id=ph["rep_id"], amount=r["returns"]))
+    for a, r in rates["areas"].items():
+        if r["rate"] is not None and r["rate"] >= ratio * company and r["returns"] >= min_v:
+            out.append(draft("returns_high", "warning", "area", a, f"a{a}",
+                             f"منطقة {area_names.get(a, a)}: المرتجع {pct(r['rate'])} من المبيعات ({money(r['returns'])} د.ع) — معدل الشركة {pct(company)}",
+                             "راجع مرتجعات المنطقة: أي مواد وأي صيدليات", {**r, "company_rate": company}, area_id=a, amount=r["returns"]))
+    return out
+
+
+# ---------------------------------------------------------------- bonus dependence
+
+async def bonus_signals(db: AsyncSession, base: Snapshot, today: date, s: dict) -> List[dict]:
+    since = today - timedelta(days=180)
+    per: Dict[int, list] = {}
+    for o in base.orders.values():
+        if o["day"] >= since:
+            per.setdefault(o["pharmacy"], []).append(o)
+    share_min = float(s["bonus_share"])
+    out = []
+    for pid, orders in per.items():
+        ph = base.pharmacies.get(pid)
+        if not ph or ph["type"] != "pharmacy" or len(orders) < 4:
+            continue
+        with_b = [o["total"] for o in orders if o["bonus"]]
+        without = [o["total"] for o in orders if not o["bonus"]]
+        share = len(with_b) / len(orders)
+        data = {"orders": len(orders), "with_bonus": len(with_b), "without_bonus": len(without),
+                "avg_with": round(sum(with_b) / len(with_b)) if with_b else None,
+                "avg_without": round(sum(without) / len(without)) if without else None}
+        if share >= share_min:
+            out.append(draft("bonus_only", "warning", "pharmacy", pid, str(pid),
+                             f"{ph['name']}: {len(with_b)} من {len(orders)} طلبيات ببونص — تشتري بس بالبونص",
+                             "جرّب طلبية بدون بونص، أو اربط البونص بكمية أكبر", data,
+                             area_id=ph["area_id"], rep_id=ph["rep_id"], amount=data["avg_with"]))
+        elif len(with_b) >= 2 and len(without) >= 2 and data["avg_without"] >= 0.8 * data["avg_with"]:
+            out.append(draft("bonus_not_needed", "positive", "pharmacy", pid, str(pid),
+                             f"{ph['name']}: تطلب بدون بونص بنفس الحجم تقريباً ({money(data['avg_without'])} مقابل {money(data['avg_with'])}) — البونص ما يفرق عندها",
+                             "ممكن تقلل البونص لهاي الصيدلية وتوفر الهامش", data,
+                             area_id=ph["area_id"], rep_id=ph["rep_id"]))
+    return out
+
+
+# ---------------------------------------------------------------- a new customer that did not come back
+
+async def new_customer_lost(db: AsyncSession, base: Snapshot, today: date, s: dict) -> List[dict]:
+    printed = func.coalesce(Orders.printed_at, Orders.created_at)
+    rows = (await db.execute(select(Orders.pharmacy_id, func.min(printed), func.count(Orders.id)).where(
+        Orders.status.in_(COUNTED_ORDER_STATUSES), Orders.pharmacy_id.in_(list(base.pharmacies) or [-1]))
+        .group_by(Orders.pharmacy_id))).all()
+    wait = int(s["new_customer_days"])
+    out = []
+    for pid, first, n in rows:
+        d = local_day(first)
+        if d is None or n != 1 or (today - d).days > 120 or (today - d).days < wait:
+            continue
+        ph = base.pharmacies[pid]
+        if ph["type"] != "pharmacy":
+            continue
+        out.append(draft("new_customer_lost", "warning", "pharmacy", pid, str(pid),
+                         f"{ph['name']}: زبون جديد طلب أول مرة يوم {d} وصارله {(today - d).days} يوم ما رجع",
+                         "زيارة متابعة: شلون جانت الطلبية الأولى؟ (سعر، توصيل، بونص)",
+                         {"first_order": d.isoformat(), "days_since": (today - d).days},
+                         area_id=ph["area_id"], rep_id=ph["rep_id"]))
     return out

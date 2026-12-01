@@ -370,3 +370,91 @@ manager. Nothing is pushed until the owner says «ثبت».
   app.
 - Query shapes and batching.
 - Card and table styling: the app's existing look, RTL, no horizontal scroll on phones.
+
+---
+
+## Addendum, 2026-12-01: additions after the demo
+
+The owner looked at a demo with 6 months of local data. Order-rhythm alerts flooded (43 of 57), so
+they asked for the fixes and the ideas below.
+
+**Production facts (read-only):**
+- All 4,888 pharmacies have `credit_limit` = 1,000,000, the backfilled default.
+- The app holds only 174 order lines and 3 returns, so the order-based signals stay thin until
+  orders go through the app. The debt and payment signals work from the uploaded invoices.
+
+### A1. Order rhythm, fixed
+
+- The alert fires **at the expected date** (`reorder_slack` default 1.0, owner).
+- Only regular products count, your call:
+  - ≥ `reorder_min_orders` (4) order days;
+  - gaps with a coefficient of variation ≤ `reorder_regular_cv` (0.5).
+- **One alert per pharmacy** (`reorder:{pharmacy}`) lists its late products: from the order rhythm,
+  and from the shelf counts that run out.
+- `other_source` stays per product.
+
+**Order appointment («موعد الطلبية»), owner:**
+- A new optional date on the pharmacy visit form, for any visit type except «طلبية جديدة». It goes
+  into a new table `order_appointments`: log_id, pharmacy_id, rep user / id, date.
+- While a future order appointment exists, the pharmacy's `reorder` alert is held.
+- On the date, the Cycle Plan suggests the pharmacy (reason `reorder`, need_by = date).
+- If the date has passed and no order (any status but rejected or refused) came after the visit, a
+  `order_promise` warning appears: «وعدت بطلبية يوم X وما طلبت».
+- An order closes it.
+
+### A2. Credit limit (`credit_limit`)
+
+- Owner chose option A: only pharmacies whose limit was changed from 1,000,000 (and is not null)
+  are checked.
+- Debt = the open invoices, matched by name keys.
+- ≥ `credit_warn_pct` (80%) of the limit → warning; ≥ 100% → critical.
+- It shows on the order screens (live flags) and on the Reports page.
+
+### A3. Visits without a result (rep evaluation, reps tab, not customer alerts)
+
+**Sales rep, for the month:**
+- The share of his pharmacy visits that no order (any status but rejected or refused, created from
+  the visit day to +`no_result_days` (3)) and no payment followed.
+- The pharmacies he visited ≥3 times with no result.
+- Badge «زيارات بدون نتيجة» when the share is ≥ 60% (your call).
+
+**Scientific rep:**
+- The share of his item visits (≥30 days old, with a pharmacy) that were not followed by that
+  pharmacy's pull of the item.
+- How many of his visits cannot be measured (no pharmacy or no item).
+
+### A4. Returns
+
+**Rate** = approved returns value (qty × product price) / sales value, over 90 days, per area, per
+pharmacy and per rep.
+
+**Where it shows:**
+- Rankings on the customers tab: the top areas, pharmacies and reps.
+- A returns rate on each rep card, with the badge «مرتجع عالي» at ≥ 2× the company rate.
+- A `returns_high` alert for a pharmacy or an area at ≥ `returns_ratio` (2) × the company rate,
+  with returns ≥ `returns_min_value` (50,000).
+
+### A5. Bonus dependence
+
+Per pharmacy, over 180 days, with ≥ 4 counted orders. A bonus order is one with gift units or a cash
+bonus.
+- **`bonus_only` (warning):** ≥ `bonus_share` (0.8) of its orders carry a bonus.
+  - Reading: «تشتري بس بالبونص».
+- **`bonus_not_needed` (positive):** at least 2 orders with a bonus and 2 without, and its order
+  value without bonus is ≥ 80% of its value with bonus.
+  - Reading: «البونص ما يفرق عندها — ممكن تقلله».
+
+### A6. New customer did not come back (`new_customer_lost`)
+
+- The pharmacy's first counted order ever was in the last 120 days, it has exactly one order, and
+  it has been ≥ `new_customer_days` (30) since.
+- Warning.
+
+### A7. Weekly digest
+
+- On Saturday (Baghdad time), the job sends each user whose role can view `reports` an in-app bell
+  notification. It reuses `order_events`: kind `weekly_digest`, order_id 0.
+- **Contents:** the counts per severity and the top three critical readings. Tapping it opens
+  `/reports`.
+- **Limits:** in-app only (no phone push or WhatsApp today). Once a week, guarded by the
+  `report_job_runs` counts.

@@ -50,3 +50,17 @@ class ReportJobRuns(Base):
     finished_at = Column(DateTime(timezone=True), nullable=True)
     counts = Column(Text, nullable=True)
     error = Column(Text, nullable=True)
+
+
+class OrderAppointments(Base):
+    """«موعد الطلبية»: a pharmacy told the rep to come back on a date for its order (pharmacy visit)."""
+    __tablename__ = "order_appointments"
+    __table_args__ = {"extend_existing": True}
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True, nullable=False)
+    log_id = Column(Integer, nullable=True, index=True)
+    pharmacy_id = Column(Integer, nullable=False, index=True)
+    rep_id = Column(Integer, nullable=True)
+    user_id = Column(String, nullable=True)
+    order_date = Column(String, nullable=False)  # YYYY-MM-DD
+    created_at = Column(DateTime(timezone=True), nullable=False)

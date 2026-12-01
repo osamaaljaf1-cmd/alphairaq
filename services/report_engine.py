@@ -16,20 +16,23 @@ from typing import Dict, Iterable, List, Optional
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from models.smart_alerts import ReportJobRuns, ReportSettings, SmartAlerts
+from models.smart_alerts import OrderAppointments, ReportJobRuns, ReportSettings, SmartAlerts
 from services import report_signals as sig
 from services.coaching_brief import BAGHDAD
 
 logger = logging.getLogger(__name__)
 
 DEFAULTS: Dict[str, float] = {
-    "job_hours": 4, "reorder_min_orders": 3, "reorder_history_days": 180, "reorder_slack": 1.5, "lead_days": 3,
+    "job_hours": 4, "reorder_min_orders": 4, "reorder_history_days": 180, "reorder_slack": 1.0, "reorder_regular_cv": 0.5, "lead_days": 3,
     "gap_visits": 2, "gap_window_days": 60, "gap_wait_days": 30, "gap_deal_weight": 2,
     "postpone_count": 2, "bnp_window_days": 60, "bnp_pay_drop": 0.5,
     "area_window_days": 90, "area_gap_ratio": 0.6, "area_min_pharmacies": 5, "area_growth_pct": 20,
+    "credit_warn_pct": 80, "no_result_days": 3, "returns_window_days": 90, "returns_ratio": 2, "returns_min_value": 50000,
+    "bonus_share": 0.8, "new_customer_days": 30,
 }
-PHARMACY_KINDS = ("reorder", "other_source", "postponing", "buying_not_paying")
-ALL_KINDS = PHARMACY_KINDS + ("doctor_gap", "area_gap", "area_growth")
+PHARMACY_KINDS = ("reorder", "other_source", "order_promise", "postponing", "buying_not_paying", "credit_limit",
+                  "bonus_only", "bonus_not_needed", "new_customer_lost")
+ALL_KINDS = PHARMACY_KINDS + ("doctor_gap", "area_gap", "area_growth", "returns_high")
 
 _ready = False
 
@@ -39,7 +42,7 @@ async def ensure_tables(db: AsyncSession) -> None:
     if _ready:
         return
     conn = await db.connection()
-    for t in (SmartAlerts, ReportSettings, ReportJobRuns):
+    for t in (SmartAlerts, ReportSettings, ReportJobRuns, OrderAppointments):
         await conn.run_sync(lambda c, t=t: t.__table__.create(c, checkfirst=True))
     await db.commit()
     _ready = True
@@ -76,8 +79,16 @@ async def compute(db: AsyncSession, today: date, s: dict, pharmacy_ids: Optional
     kinds = set(kinds)
     base = await sig.Snapshot.load(db, today, history_days(s), pharmacy_ids)
     out: List[dict] = []
-    if kinds & {"reorder", "other_source"}:
+    if kinds & {"reorder", "other_source", "order_promise"}:
         out += [d for d in await sig.order_rhythm(db, base, today, s) if d["kind"] in kinds]
+    if "credit_limit" in kinds:
+        out += await sig.credit_limit(db, base, today, s)
+    if kinds & {"bonus_only", "bonus_not_needed"}:
+        out += [d for d in await sig.bonus_signals(db, base, today, s) if d["kind"] in kinds]
+    if "new_customer_lost" in kinds:
+        out += await sig.new_customer_lost(db, base, today, s)
+    if "returns_high" in kinds and pharmacy_ids is None:
+        out += await sig.returns_signals(db, base, today, s)
     if "doctor_gap" in kinds:
         out += await sig.doctor_gap(db, base, today, s, pharmacy_ids)
     if "postponing" in kinds:
@@ -190,7 +201,7 @@ async def pharmacy_flags(db: AsyncSession, pharmacy_id: int) -> List[dict]:
     """The order-screen warnings for one pharmacy, computed now (nothing stored)."""
     today = today_baghdad()
     s = await settings(db)
-    drafts = await compute(db, today, s, {pharmacy_id}, ("buying_not_paying", "postponing"))
+    drafts = await compute(db, today, s, {pharmacy_id}, ("buying_not_paying", "postponing", "credit_limit"))
     return [{"kind": d["kind"], "severity": d["severity"], "reading": d["reading"], "suggestion": d["suggestion"],
              "data": json.loads(d["data"])} for d in drafts]
 
@@ -220,6 +231,7 @@ async def run_job_db(db: AsyncSession, force: bool = False) -> Optional[dict]:
     await db.commit()
     try:
         counts = await run_all(db)
+        counts["digest"] = await send_weekly_digest(db)
         run.counts = json.dumps(counts)
     except Exception as e:
         logger.exception("smart reports job failed")
@@ -230,6 +242,61 @@ async def run_job_db(db: AsyncSession, force: bool = False) -> Optional[dict]:
     db.add(run)
     await db.commit()
     return counts
+
+
+DIGEST_MARK = "digest_week"
+
+
+async def send_weekly_digest(db: AsyncSession, force: bool = False) -> int:
+    """On Saturday (Baghdad), once a week: a bell notification to each user whose role can view the
+    reports page, with the counts and the top critical readings of their scope."""
+    from types import SimpleNamespace
+
+    from sqlalchemy import text
+
+    from models.app_users import App_users
+    from models.order_deliveries import OrderEvents
+    from models.representatives import Representatives
+    from services.area_scope import get_customer_scope
+
+    today = today_baghdad()
+    week = today.isocalendar()[0] * 100 + today.isocalendar()[1]
+    if not force and today.weekday() != 5:
+        return 0
+    mark = await db.get(ReportSettings, DIGEST_MARK)
+    if not force and mark is not None and int(mark.value or 0) == week:
+        return 0
+    roles = {r for (r,) in (await db.execute(text("SELECT role FROM permissions WHERE page = 'reports' AND can_view"))).all()} | {"admin"}
+    users: Dict[str, str] = {}
+    for uid, role in (await db.execute(select(App_users.user_id, App_users.role))).all():
+        users[uid] = role
+    for uid, role in (await db.execute(select(Representatives.user_id, Representatives.role))).all():
+        users[uid] = role  # a rep row decides the role, as in permission_check
+    alerts = (await db.execute(select(SmartAlerts).where(SmartAlerts.status.in_(("open", "tasked"))))).scalars().all()
+    from routers.order_deliveries import ensure_tables as ensure_event_tables
+
+    await ensure_event_tables(db)
+    sent = 0
+    for uid, role in users.items():
+        if role not in roles or not uid:
+            continue
+        scope = await get_customer_scope(db, SimpleNamespace(id=uid, role=role))
+        mine = [a for a in alerts if scope.unrestricted or scope.covers(a.area_id, a.rep_id)]
+        if not mine:
+            continue
+        crit = sorted([a for a in mine if a.severity == "critical"], key=lambda a: -(a.amount or 0))
+        warn = sum(1 for a in mine if a.severity == "warning")
+        good = sum(1 for a in mine if a.severity == "positive")
+        lines = [f"ملخص الأسبوع: {len(crit)} حرجة، {warn} تحذير، {good} إيجابية"]
+        lines += [f"• {a.reading[:140]}" for a in crit[:3]]
+        db.add(OrderEvents(target_user_id=uid, kind="weekly_digest", order_id=0, message=chr(10).join(lines)))
+        sent += 1
+    if mark is None:
+        db.add(ReportSettings(key=DIGEST_MARK, value=week))
+    else:
+        mark.value = week
+    await db.commit()
+    return sent
 
 
 async def loop(session_maker, first_delay: int = 60, every: int = 600) -> None:

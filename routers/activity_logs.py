@@ -2,7 +2,7 @@ import json
 import logging
 from typing import List, Optional
 
-from datetime import datetime, date
+from datetime import date, datetime, timezone
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
@@ -162,6 +162,8 @@ class PharmacyVisitRequest(BaseModel):
     # collection_date is then the nearest of them
     appointments: Optional[List[AppointmentIn]] = None
     shelf: Optional[List[ShelfItem]] = None  # the shelf count, when the rep took one
+    # «موعد الطلبية»: the pharmacy told the rep to come back on this day for its order (smart reports)
+    order_date: Optional[date] = None
 
 
 # ---------- Routes ----------
@@ -247,6 +249,14 @@ async def log_pharmacy_visit(
 
         await ensure_appointments_table(db)
 
+    order_date = data.order_date if data.visit_type != "new_order" else None
+    if order_date is not None:
+        from services.report_engine import ensure_tables as ensure_report_tables, today_baghdad
+
+        if order_date < today_baghdad():
+            raise HTTPException(status_code=422, detail="موعد الطلبية لازم يكون اليوم أو بعده")
+        await ensure_report_tables(db)
+
     service = Activity_logsService(db)
     try:
         visit_data = {
@@ -266,6 +276,17 @@ async def log_pharmacy_visit(
         result = await service.create(visit_data, user_id=str(current_user.id))
         if not result:
             raise HTTPException(status_code=400, detail="Failed to log pharmacy visit")
+        if order_date is not None:
+            from models.smart_alerts import OrderAppointments
+            from models.representatives import Representatives as _Reps
+
+            from sqlalchemy import select as _sel
+
+            rep_row = (await db.execute(_sel(_Reps.id).where(_Reps.user_id == str(current_user.id)))).scalar()
+            db.add(OrderAppointments(log_id=result.id, pharmacy_id=data.pharmacy_id, rep_id=data.rep_id or rep_row,
+                                     user_id=str(current_user.id), order_date=order_date.isoformat(),
+                                     created_at=datetime.now(timezone.utc)))
+            await db.commit()
         if appointments:
             import json as _json
             from models.collection_appointments import CollectionAppointments

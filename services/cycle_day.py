@@ -97,6 +97,11 @@ async def candidates(db: AsyncSession, rep_user_id: str, area_ids: List[int], da
             _add(out, ("pharmacy", d["pharmacy_id"]), "collection", amount=d["amount"])
         for r in card["reorder"]:
             _add(out, ("pharmacy", r["pharmacy_id"]), "reorder", need_by=r.get("need_by"))
+        from services.report_signals import open_order_appointments
+
+        for pid, a in (await open_order_appointments(db, [p[0] for p in pharmacies])).items():
+            if a["date"] <= day:  # the pharmacy said: come back on this day for the order
+                _add(out, ("pharmacy", pid), "reorder", need_by=a["date"].isoformat())
     else:
         accounts = {d[0]: d[1] for d in doctors}
         cls = await classify(db, "doctor", list(accounts), today, credit)

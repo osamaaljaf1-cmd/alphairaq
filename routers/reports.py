@@ -160,6 +160,43 @@ async def _appointments_kept(db: AsyncSession, rep: Representatives, first: date
     return {"due": due, "kept": kept, "pct": round(kept / due * 100, 1) if due else None}
 
 
+async def _no_result(db: AsyncSession, rep: Representatives, start: datetime, end: datetime, days: int) -> dict:
+    """A sales rep's pharmacy visits that no order (any status but rejected) and no payment of that
+    pharmacy followed within ``days`` days, and the pharmacies he visited 3+ times without a result."""
+    from models.orders import Orders
+
+    visits = (await db.execute(select(Activity_logs.pharmacy_id, Activity_logs.timestamp).where(
+        Activity_logs.user_id == rep.user_id, Activity_logs.type == "pharmacy_visit", Activity_logs.pharmacy_id.isnot(None),
+        Activity_logs.timestamp >= start, Activity_logs.timestamp < end))).all()
+    if not visits:
+        return {"visits": 0, "without_result": 0, "pct": None, "pharmacies": []}
+    pids = {p for p, _ in visits}
+    orders: Dict[int, list] = {}
+    for pid, at in (await db.execute(select(Orders.pharmacy_id, Orders.created_at).where(
+            Orders.pharmacy_id.in_(pids), Orders.status.notin_(("rejected", "refused", "canceled", "cancelled")),
+            Orders.created_at >= start))).all():
+        if at is not None:
+            orders.setdefault(pid, []).append(sig.local_day(at))
+    ph = {p: (n, a) for p, n, a in (await db.execute(select(Pharmacies.id, Pharmacies.name, Pharmacies.area).where(Pharmacies.id.in_(pids)))).all()}
+    keys = {p: pharmacy_name_keys(n, a) for p, (n, a) in ph.items()}
+    pays: Dict[str, list] = {}
+    for name, at in (await db.execute(select(Payments.customer_name, Payments.created_at).where(
+            (Payments.status.is_(None)) | (Payments.status != "canceled"), Payments.created_at >= start))).all():
+        if at is not None:
+            pays.setdefault(normalize_name(name), []).append(sig.local_day(at))
+    none = 0
+    per: Dict[int, list] = {}
+    for pid, at in visits:
+        d = sig.local_day(at)
+        hit = any(d <= o <= d + timedelta(days=days) for o in orders.get(pid, [])) or any(
+            d <= t <= d + timedelta(days=days) for k in keys.get(pid, []) for t in pays.get(k, []))
+        per.setdefault(pid, []).append(hit)
+        none += 0 if hit else 1
+    stuck = [{"id": p, "name": ph.get(p, ("",))[0], "visits": len(h)} for p, h in per.items() if len(h) >= 3 and not any(h)]
+    return {"visits": len(visits), "without_result": none, "pct": round(none / len(visits) * 100, 1),
+            "pharmacies": sorted(stuck, key=lambda x: -x["visits"])}
+
+
 async def _medical(db: AsyncSession, rep: Representatives, start: datetime, end: datetime, today: date) -> dict:
     vs = (await db.execute(select(Activity_logs).where(
         Activity_logs.user_id == rep.user_id, Activity_logs.type == "doctor_visit",
@@ -174,7 +211,8 @@ async def _medical(db: AsyncSession, rep: Representatives, start: datetime, end:
             if any(p == v.pharmacy_id and pr == v.item_id and d0 <= d <= d0 + timedelta(days=30) for p, pr, d, *_ in base.lines):
                 converted += 1
     return {"doctor_visits": len(vs), "with_pharmacy_pct": round(len(with_ph) / len(vs) * 100, 1) if vs else None,
-            "conversion_pct": round(converted / len(ripe) * 100, 1) if ripe else None, "ripe_visits": len(ripe)}
+            "conversion_pct": round(converted / len(ripe) * 100, 1) if ripe else None, "ripe_visits": len(ripe),
+            "without_result": len(ripe) - converted, "unmeasurable": sum(1 for v in vs if not v.pharmacy_id or not v.item_id)}
 
 
 @router.get("/rep-options")
@@ -201,6 +239,9 @@ async def reps_report(month: Optional[str] = None, db: AsyncSession = Depends(ge
     py, pm = (y - 1, 12) if m == 1 else (y, m - 1)
     pstart, pend = month_bounds(py, pm)
     net_prev = await net_sales_by_rep(db, pstart, pend)
+    s = await engine.settings(db)
+    rbase = await sig.Snapshot.load(db, today, int(s["returns_window_days"]) + 5)
+    rrates = await sig.returns_rates(db, rbase, today, s)
     out = []
     for r in reps:
         row = {"representative_id": r.id, "rep_name": r.name, "role": r.role}
@@ -232,6 +273,10 @@ async def reps_report(month: Optional[str] = None, db: AsyncSession = Depends(ge
         row["dv_score"] = round(sum(scores) / len(scores), 1) if scores else None
         if r.role == "scientific":
             row["medical"] = await _medical(db, r, start, end, today)
+        else:
+            row["no_result"] = await _no_result(db, r, start, end, int(s["no_result_days"]))
+        rr = rrates["reps"].get(r.id)
+        row["returns"] = {**rr, "company_rate": rrates["company_rate"]} if rr else None
         out.append(row)
     visit_median = median([x["visits"] for x in out]) if out else 0
     for x in out:
@@ -247,6 +292,14 @@ async def reps_report(month: Optional[str] = None, db: AsyncSession = Depends(ge
         med = x.get("medical")
         if med and med["with_pharmacy_pct"] is not None and med["with_pharmacy_pct"] < 50:
             badges.append({"tone": "warning", "text": "تقارير بدون صيدلية"})
+        nr = x.get("no_result")
+        if nr and nr["visits"] >= 5 and nr["pct"] is not None and nr["pct"] >= 60:
+            badges.append({"tone": "warning", "text": "زيارات بدون نتيجة"})
+        if med and med["ripe_visits"] >= 3 and med["conversion_pct"] is not None and med["conversion_pct"] < 40:
+            badges.append({"tone": "warning", "text": "زيارات أطباء بدون سحب"})
+        rt = x.get("returns")
+        if rt and rt.get("rate") is not None and rt.get("company_rate") and rt["rate"] >= 2 * rt["company_rate"]:
+            badges.append({"tone": "warning", "text": "مرتجع عالي"})
         if cov is not None and cov >= 80 and (x["target_pct"] or 0) >= 100:
             badges.append({"tone": "positive", "text": "تغطية وتحقيق ممتازين"})
         x["badges"] = badges
@@ -272,6 +325,30 @@ async def summary(month: Optional[str] = None, db: AsyncSession = Depends(get_db
             "adherence_pct": round(kept / planned * 100, 1) if planned else None,
             "net_sales": net, "target": round(target), "target_pct": round(net / target * 100, 1) if target else None,
             "collected": sum(r["collected"] for r in reps), "critical_alerts": len(crit)}
+
+
+# ---------------------------------------------------------------- returns ranking
+
+@router.get("/returns")
+async def returns_ranking(db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
+    """The most returning areas, pharmacies and reps (approved returns / sales, last N days)."""
+    scope = await _viewer(db, current_user)
+    today = engine.today_baghdad()
+    s = await engine.settings(db)
+    base = await sig.Snapshot.load(db, today, int(s["returns_window_days"]) + 5)
+    r = await sig.returns_rates(db, base, today, s)
+    names_a = dict((await db.execute(select(Areas.id, Areas.name))).all())
+    names_r = dict((await db.execute(select(Representatives.id, Representatives.name))).all())
+
+    def rows(table, name, visible):
+        out = [{"id": k, "name": name(k), **v} for k, v in table.items() if visible(k)]
+        return sorted(out, key=lambda x: -(x["returns"] or 0))[:10]
+
+    ph_ok = lambda p: scope.unrestricted or scope.covers(base.pharmacies[p]["area_id"], base.pharmacies[p]["rep_id"])
+    return {"window_days": r["window_days"], "company_rate": r["company_rate"],
+            "areas": rows(r["areas"], lambda a: names_a.get(a), lambda a: scope.unrestricted or a in (scope.area_ids or set())),
+            "pharmacies": rows(r["pharmacies"], lambda p: base.pharmacies[p]["name"], ph_ok),
+            "reps": rows(r["reps"], lambda i: names_r.get(i), lambda i: scope.unrestricted or i in (scope.rep_ids or []))}
 
 
 # ---------------------------------------------------------------- area x product
@@ -348,6 +425,8 @@ async def make_task(alert_id: int, data: TaskIn, db: AsyncSession = Depends(get_
         raise HTTPException(status_code=400, detail="التنبيه مسكّر")
     if a.subject_type == "area":
         raise HTTPException(status_code=400, detail="تنبيه المنطقة ما يصير مهمة — حوّل صيدلياته وحدة وحدة من القائمة")
+    if a.severity == "positive":
+        raise HTTPException(status_code=400, detail="هذا تنبيه إيجابي، ما يحتاج مهمة")
     rep = await db.get(Representatives, data.rep_id or a.rep_id or -1)
     if rep is None:
         raise HTTPException(status_code=400, detail="اختار المندوب")
@@ -396,6 +475,14 @@ async def refresh(db: AsyncSession = Depends(get_db), current_user: UserResponse
     await require_admin(db, current_user)
     counts = await engine.run_job_db(db, force=True)
     return {"counts": counts}
+
+
+@router.post("/digest")
+async def digest_now(db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
+    """(admin) Send the weekly digest now, whatever the day."""
+    await require_admin(db, current_user)
+    await engine.ensure_tables(db)
+    return {"sent": await engine.send_weekly_digest(db, force=True)}
 
 
 @router.get("/settings")
