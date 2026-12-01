@@ -609,7 +609,7 @@ async def bonus_signals(db: AsyncSession, base: Snapshot, today: date, s: dict) 
                              area_id=ph["area_id"], rep_id=ph["rep_id"], amount=data["avg_with"]))
         elif len(with_b) >= 2 and len(without) >= 2 and data["avg_without"] >= 0.8 * data["avg_with"]:
             out.append(draft("bonus_not_needed", "positive", "pharmacy", pid, str(pid),
-                             f"{ph['name']}: تطلب بدون بونص بنفس الحجم تقريباً ({money(data['avg_without'])} مقابل {money(data['avg_with'])}) — البونص ما يفرق عندها",
+                             f"{ph['name']}: معدل طلبيتها بدون بونص {money(data['avg_without'])} وببونص {money(data['avg_with'])} — البونص ما يفرق عندها",
                              "ممكن تقلل البونص لهاي الصيدلية وتوفر الهامش", data,
                              area_id=ph["area_id"], rep_id=ph["rep_id"]))
     return out
