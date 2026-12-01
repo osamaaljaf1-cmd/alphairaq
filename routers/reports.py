@@ -555,8 +555,11 @@ async def get_report_settings(db: AsyncSession = Depends(get_db), current_user: 
 
 @router.put("/settings")
 async def put_report_settings(values: Dict[str, float], db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
-    await require_admin(db, current_user)
-    await engine.ensure_tables(db)
+    """The admin, or a role given «تعديل» (can_edit) on the reports page, changes the settings."""
+    await _viewer(db, current_user)
+    role = await resolve_user_role(db, current_user)
+    if role not in (None, "admin") and not await has_permission(db, role, PAGE, "edit"):
+        raise HTTPException(status_code=403, detail="ما عندك صلاحية تعديل إعدادات التقارير")
     for k, v in values.items():
         if k not in engine.DEFAULTS:
             raise HTTPException(status_code=400, detail=f"إعداد غير معروف: {k}")
