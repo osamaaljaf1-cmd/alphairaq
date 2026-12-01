@@ -458,3 +458,11 @@ bonus.
   `/reports`.
 - **Limits:** in-app only (no phone push or WhatsApp today). Once a week, guarded by the
   `report_job_runs` counts.
+
+## Addendum 2026-12-01 (2): warn early, and filters
+
+- **Reorder warns `lead_days` (5) before the expected date** (owner: «قبل لا يخلص الايتم بخمس ايام … علمود لا نخسر الزبون من شركة منافسة»).
+  The cadence date is `last order + interval × reorder_slack`; the shelf date is the day stock runs out.
+  Before that date the reading is «قرب موعد طلب N مواد (خلال X يوم)», after it «فات موعد طلب». Each product carries `due` and `days_left`, and the alert carries `past_due`.
+- **Filters on the Reports page: one rep and/or one area**, on top of the caller's scope (`rep_id`, `area_id` on alerts, summary, reps, returns and area-products; `GET /area-options`).
+  A rep filter keeps that rep's pharmacies' alerts plus the area alerts of his areas. An area filter keeps that area's alerts, pharmacies and the reps covering it.

@@ -4,7 +4,8 @@ Each signal returns alert drafts:
 {key, kind, severity, subject_type, subject_id, product_id, area_id, rep_id, reading, suggestion, data, amount}
 
 1. reorder / other_source - a pharmacy's product: from its shelf counts when it has them (stock runs
-   out / it bought elsewhere), else from its order rhythm (gone ``reorder_slack`` x its usual gap);
+   out / it bought elsewhere), else from its order rhythm (due ``reorder_slack`` x its usual gap after
+   the last order); both warn ``lead_days`` (5) before that date, so the rep gets there before a rival;
 2. doctor_gap - a doctor visited on a product (deal visits weigh more) while his pharmacy (the one in
    the report, or one linked to him) has not bought it since;
 3. postponing - a customer moved its collection appointment again and again without paying;
@@ -167,10 +168,13 @@ async def order_rhythm(db: AsyncSession, base: Snapshot, today: date, s: dict) -
                                  f"تأكد من سعر {name} وتوفرها عدنا، وشوف منو يجهزها", {"source": "shelf", **_shelf_numbers(p)},
                                  product_id=p["product_id"], area_id=ph["area_id"], rep_id=ph["rep_id"]))
             elif p.get("need_by") and p["need_by"] <= today.isoformat() and (pid, p["product_id"]) not in base.on_way:
-                late.setdefault(pid, []).append({"product_id": p["product_id"], "name": name, "source": "shelf",
-                                                 "text": f"{name} تخلص بالرف بحدود {_runs_out(today, p)}", **_shelf_numbers(p)})
+                left = p.get("days_left")
+                late.setdefault(pid, []).append({**_shelf_numbers(p), "product_id": p["product_id"], "name": name, "source": "shelf",
+                                                 "due": _runs_out(today, p), "days_left": None if left is None else max(int(left), 0),
+                                                 "text": f"{name} تخلص بالرف بحدود {_runs_out(today, p)}"})
 
     min_orders, slack, cv_max = int(s["reorder_min_orders"]), float(s["reorder_slack"]), float(s["reorder_regular_cv"])
+    lead = int(s["lead_days"])
     since = today - timedelta(days=int(s["reorder_history_days"]))
     days: Dict[tuple, Dict[date, float]] = {}
     for pid, product, d, units, value, _ in base.lines:
@@ -193,14 +197,17 @@ async def order_rhythm(db: AsyncSession, base: Snapshot, today: date, s: dict) -
         if spread > cv_max:
             continue  # not a regular buy: its gaps vary too much to expect a date
         gone = (today - ds[-1]).days
-        if gone < interval * slack:
-            continue
+        due = ds[-1] + timedelta(days=round(interval * slack))
+        if today < due - timedelta(days=lead):
+            continue  # not yet within the warning window before its expected date
         name = base.products.get(product) or "مادة"
+        left = (due - today).days
         late.setdefault(pid, []).append({"product_id": product, "name": name, "source": "cadence",
                                          "usual_interval": round(interval, 1), "days_since": gone, "last_order": ds[-1].isoformat(),
-                                         "due": (ds[-1] + timedelta(days=round(interval * slack))).isoformat(),
+                                         "due": due.isoformat(), "days_left": left,
                                          "avg_value": round(sum(by_day.values()) / len(by_day)),
-                                         "text": f"{name} كل {round(interval)} يوم، صارلها {gone}"})
+                                         "text": f"{name} كل {round(interval)} يوم، صارلها {gone}"
+                                                 + (f" (موعدها بعد {left} يوم)" if left > 0 else "")})
 
     for pid, items in late.items():
         ph = base.pharmacies[pid]
@@ -209,11 +216,16 @@ async def order_rhythm(db: AsyncSession, base: Snapshot, today: date, s: dict) -
             continue  # the pharmacy gave a later date: wait for it
         items.sort(key=lambda i: -(i.get("avg_value") or 0))
         value = sum(i.get("avg_value") or 0 for i in items)
+        n = f"{len(items)} {'مادة' if len(items) == 1 else 'مواد'}"
+        overdue = any((i.get("days_left") or 0) <= 0 for i in items)
+        soonest = min((i["days_left"] for i in items if i.get("days_left") is not None), default=0)
+        head = f"فات موعد طلب {n}" if overdue else f"قرب موعد طلب {n} (خلال {soonest} يوم)"
         out.append(draft("reorder", "warning", "pharmacy", pid, str(pid),
-                         f"{ph['name']}: فات موعد طلب {len(items)} {'مادة' if len(items) == 1 else 'مواد'} — " + "، ".join(i["text"] for i in items[:4])
+                         f"{ph['name']}: {head} — " + "، ".join(i["text"] for i in items[:4])
                          + ("…" if len(items) > 4 else ""),
-                         f"زيارة لـ{ph['name']} وأخذ طلبية ({'، '.join(i['name'] for i in items[:3])})",
-                         {"products": items, "value": round(value)},
+                         f"زيارة لـ{ph['name']} وأخذ طلبية ({'، '.join(i['name'] for i in items[:3])})"
+                         + ("" if overdue else " قبل لا تشتري من شركة ثانية"),
+                         {"products": items, "value": round(value), "past_due": overdue},
                          product_id=items[0]["product_id"] if len(items) == 1 else None,
                          area_id=ph["area_id"], rep_id=ph["rep_id"], amount=round(value) or None))
 

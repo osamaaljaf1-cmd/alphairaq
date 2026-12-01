@@ -57,6 +57,36 @@ def _month(month: Optional[str]) -> tuple:
     return t.year, t.month
 
 
+class Focus:
+    """The page's optional filter: one rep and/or one area (on top of the caller's scope). A rep
+    filter keeps his pharmacies' alerts and the area alerts of his areas; an area filter keeps that
+    area's alerts, pharmacies and reps."""
+
+    def __init__(self, rep_id: Optional[int], area_id: Optional[int], rep_areas: set):
+        self.rep_id, self.area_id, self.rep_areas = rep_id, area_id, rep_areas
+
+    def area(self, aid: Optional[int]) -> bool:
+        return (not self.area_id or aid == self.area_id) and (not self.rep_id or aid in self.rep_areas)
+
+    def pharmacy(self, area_id: Optional[int], rep_id: Optional[int]) -> bool:
+        return (not self.area_id or area_id == self.area_id) and (not self.rep_id or rep_id == self.rep_id)
+
+    def rep(self, rid: int, areas: set) -> bool:
+        return (not self.rep_id or rid == self.rep_id) and (not self.area_id or self.area_id in areas)
+
+    def alert(self, a: SmartAlerts) -> bool:
+        area = a.subject_id if a.subject_type == "area" else a.area_id
+        if self.area_id and area != self.area_id:
+            return False
+        if self.rep_id and not (a.rep_id == self.rep_id or (a.rep_id is None and area in self.rep_areas)):
+            return False
+        return True
+
+
+async def _focus(db: AsyncSession, rep_id: Optional[int], area_id: Optional[int]) -> Focus:
+    return Focus(rep_id, area_id, await _areas_for_reps(db, [rep_id]) if rep_id else set())
+
+
 def _alert_out(a: SmartAlerts, names: dict) -> dict:
     return {
         "id": a.id, "kind": a.kind, "severity": a.severity, "subject_type": a.subject_type, "subject_id": a.subject_id,
@@ -91,17 +121,21 @@ SEVERITY_ORDER = {"critical": 0, "warning": 1, "positive": 2}
 @router.get("/alerts")
 async def list_alerts(
     kind: Optional[str] = None, severity: Optional[str] = None, status: str = Query("active"),
+    rep_id: Optional[int] = None, area_id: Optional[int] = None,
     limit: int = Query(200, ge=1, le=2000), db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user),
 ):
-    """The alerts in the caller's scope, the most serious first. status: active (open + tasked) | open | tasked | closed."""
+    """The alerts in the caller's scope (and the optional rep / area filter), the most serious first.
+    status: active (open + tasked) | open | tasked | closed."""
     scope = await _viewer(db, current_user)
+    focus = await _focus(db, rep_id, area_id)
     q = select(SmartAlerts)
     q = q.where(SmartAlerts.status.in_(("open", "tasked"))) if status == "active" else q.where(SmartAlerts.status == status)
     if kind:
         q = q.where(SmartAlerts.kind.in_(kind.split(",")))
     if severity:
         q = q.where(SmartAlerts.severity.in_(severity.split(",")))
-    rows = [a for a in (await db.execute(q)).scalars().all() if scope.unrestricted or scope.covers(a.area_id, a.rep_id)]
+    rows = [a for a in (await db.execute(q)).scalars().all()
+            if (scope.unrestricted or scope.covers(a.area_id, a.rep_id)) and focus.alert(a)]
     rows.sort(key=lambda a: (SEVERITY_ORDER.get(a.severity, 9), a.status == "tasked", -(a.amount or 0), a.id))
     rows = rows[:limit]
     names = await _names(db, rows)
@@ -222,8 +256,19 @@ async def rep_options(db: AsyncSession = Depends(get_db), current_user: UserResp
     return [{"id": r.id, "name": r.name, "role": r.role} for r in await _reps_in_scope(db, scope, current_user)]
 
 
+@router.get("/area-options")
+async def area_options(db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
+    """The areas the page can be filtered by (the caller's scope): [{id, name}]."""
+    scope = await _viewer(db, current_user)
+    q = select(Areas.id, Areas.name)
+    if not scope.unrestricted:
+        q = q.where(Areas.id.in_(scope.area_ids or {-1}))
+    return [{"id": i, "name": n} for i, n in (await db.execute(q.order_by(Areas.name))).all()]
+
+
 @router.get("/reps")
-async def reps_report(month: Optional[str] = None, db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
+async def reps_report(month: Optional[str] = None, rep_id: Optional[int] = None, area_id: Optional[int] = None,
+                      db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
     """Per rep: plan adherence, coverage, sales vs target, collected, appointments kept, Double Visit
     score, automatic badges; for medical reps the doctor visits and their conversion."""
     from services.cycle_day import month_adherence
@@ -235,6 +280,9 @@ async def reps_report(month: Optional[str] = None, db: AsyncSession = Depends(ge
     last = (end - timedelta(seconds=1)).astimezone(sig.BAGHDAD).date()
     today = engine.today_baghdad()
     reps = await _reps_in_scope(db, scope, current_user)
+    focus = await _focus(db, rep_id, area_id)
+    if rep_id:
+        reps = [r for r in reps if r.id == rep_id]
     ach = await month_achievement(db, y, m)
     py, pm = (y - 1, 12) if m == 1 else (y, m - 1)
     pstart, pend = month_bounds(py, pm)
@@ -244,9 +292,11 @@ async def reps_report(month: Optional[str] = None, db: AsyncSession = Depends(ge
     rrates = await sig.returns_rates(db, rbase, today, s)
     out = []
     for r in reps:
+        areas = await _areas_for_reps(db, [r.id])
+        if not focus.rep(r.id, areas):
+            continue
         row = {"representative_id": r.id, "rep_name": r.name, "role": r.role}
         row["adherence"] = (await month_adherence(db, r.id, r.user_id, first, min(last, today)))
-        areas = await _areas_for_reps(db, [r.id])
         kind = Doctors if r.role == "scientific" else Pharmacies
         accounts = {i for (i,) in (await db.execute(select(kind.id).where(kind.area_id.in_(areas or {-1})))).all()}
         typ = "doctor_visit" if r.role == "scientific" else "pharmacy_visit"
@@ -307,10 +357,12 @@ async def reps_report(month: Optional[str] = None, db: AsyncSession = Depends(ge
 
 
 @router.get("/summary")
-async def summary(month: Optional[str] = None, db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
+async def summary(month: Optional[str] = None, rep_id: Optional[int] = None, area_id: Optional[int] = None,
+                  db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
     """The four pulse cards: plan adherence, net sales vs target, collected, open critical alerts."""
     scope = await _viewer(db, current_user)
-    data = await reps_report(month, db, current_user)
+    focus = await _focus(db, rep_id, area_id)
+    data = await reps_report(month, rep_id, area_id, db, current_user)
     reps = data["reps"]
     planned = sum(r["adherence"].get("planned") or 0 for r in reps)
     kept = sum(min(r["adherence"].get("planned") or 0, (r["adherence"].get("planned_done") or 0) + (r["adherence"].get("backup_done") or 0)) for r in reps)
@@ -320,7 +372,7 @@ async def summary(month: Optional[str] = None, db: AsyncSession = Depends(get_db
     target = sum((v.get("target_amount") or 0) for k, v in ach["reps"].items() if k in ids)
     net = sum(r["net_sales"] for r in reps)
     crit = [a for a in (await db.execute(select(SmartAlerts).where(SmartAlerts.status == "open", SmartAlerts.severity == "critical"))).scalars().all()
-            if scope.unrestricted or scope.covers(a.area_id, a.rep_id)]
+            if (scope.unrestricted or scope.covers(a.area_id, a.rep_id)) and focus.alert(a)]
     return {"month": data["month"],
             "adherence_pct": round(kept / planned * 100, 1) if planned else None,
             "net_sales": net, "target": round(target), "target_pct": round(net / target * 100, 1) if target else None,
@@ -330,9 +382,11 @@ async def summary(month: Optional[str] = None, db: AsyncSession = Depends(get_db
 # ---------------------------------------------------------------- returns ranking
 
 @router.get("/returns")
-async def returns_ranking(db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
+async def returns_ranking(rep_id: Optional[int] = None, area_id: Optional[int] = None,
+                          db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
     """The most returning areas, pharmacies and reps (approved returns / sales, last N days)."""
     scope = await _viewer(db, current_user)
+    focus = await _focus(db, rep_id, area_id)
     today = engine.today_baghdad()
     s = await engine.settings(db)
     base = await sig.Snapshot.load(db, today, int(s["returns_window_days"]) + 5)
@@ -344,24 +398,32 @@ async def returns_ranking(db: AsyncSession = Depends(get_db), current_user: User
         out = [{"id": k, "name": name(k), **v} for k, v in table.items() if visible(k)]
         return sorted(out, key=lambda x: -(x["returns"] or 0))[:10]
 
-    ph_ok = lambda p: scope.unrestricted or scope.covers(base.pharmacies[p]["area_id"], base.pharmacies[p]["rep_id"])
+    def ph_ok(p):
+        ph = base.pharmacies[p]
+        return (scope.unrestricted or scope.covers(ph["area_id"], ph["rep_id"])) and focus.pharmacy(ph["area_id"], ph["rep_id"])
+
+    rep_areas = {i: await _areas_for_reps(db, [i]) for i in r["reps"]} if area_id else {}
     return {"window_days": r["window_days"], "company_rate": r["company_rate"],
-            "areas": rows(r["areas"], lambda a: names_a.get(a), lambda a: scope.unrestricted or a in (scope.area_ids or set())),
+            "areas": rows(r["areas"], lambda a: names_a.get(a),
+                          lambda a: (scope.unrestricted or a in (scope.area_ids or set())) and focus.area(a)),
             "pharmacies": rows(r["pharmacies"], lambda p: base.pharmacies[p]["name"], ph_ok),
-            "reps": rows(r["reps"], lambda i: names_r.get(i), lambda i: scope.unrestricted or i in (scope.rep_ids or []))}
+            "reps": rows(r["reps"], lambda i: names_r.get(i),
+                         lambda i: (scope.unrestricted or i in (scope.rep_ids or [])) and focus.rep(i, rep_areas.get(i, set())))}
 
 
 # ---------------------------------------------------------------- area x product
 
 @router.get("/area-products")
-async def area_products(db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
+async def area_products(rep_id: Optional[int] = None, area_id: Optional[int] = None,
+                        db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
     scope = await _viewer(db, current_user)
+    focus = await _focus(db, rep_id, area_id)
     today = engine.today_baghdad()
     s = await engine.settings(db)
     base = await sig.Snapshot.load(db, today, int(2 * s["area_window_days"]) + 5)
     mat = await sig.area_products(db, base, today, s)
     ratio, min_ph, growth = float(s["area_gap_ratio"]), int(s["area_min_pharmacies"]), float(s["area_growth_pct"])
-    areas = {a: v for a, v in mat["areas"].items() if scope.unrestricted or a in (scope.area_ids or set())}
+    areas = {a: v for a, v in mat["areas"].items() if (scope.unrestricted or a in (scope.area_ids or set())) and focus.area(a)}
     cells = []
     for (a, p), c in mat["cells"].items():
         if a not in areas:

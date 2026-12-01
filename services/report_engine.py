@@ -23,7 +23,7 @@ from services.coaching_brief import BAGHDAD
 logger = logging.getLogger(__name__)
 
 DEFAULTS: Dict[str, float] = {
-    "job_hours": 4, "reorder_min_orders": 4, "reorder_history_days": 180, "reorder_slack": 1.0, "reorder_regular_cv": 0.5, "lead_days": 3,
+    "job_hours": 4, "reorder_min_orders": 4, "reorder_history_days": 180, "reorder_slack": 1.0, "reorder_regular_cv": 0.5, "lead_days": 5,
     "gap_visits": 2, "gap_window_days": 60, "gap_wait_days": 30, "gap_deal_weight": 2,
     "postpone_count": 2, "bnp_window_days": 60, "bnp_pay_drop": 0.5,
     "area_window_days": 90, "area_gap_ratio": 0.6, "area_min_pharmacies": 5, "area_growth_pct": 20,
