@@ -22,7 +22,7 @@ from services import rep_scorecard as svc
 from services.access import require_admin
 from services.area_scope import _areas_for_reps
 from services.permission_check import has_permission
-from services.scorecard_math import DEFAULTS, LEVELS, OVERRIDABLE, coerce, effective, validate
+from services.scorecard_math import DEFAULTS, LEVELS, OVERRIDABLE, closeable, coerce, effective, validate
 
 logger = logging.getLogger(__name__)
 
@@ -182,8 +182,36 @@ async def month_cards(month: Optional[str] = None, db: AsyncSession = Depends(ge
     """Every rep's card for the month: the frozen rows of a closed month, else computed live."""
     _, team = await _viewer(db, current_user)
     y, m = _month(month)
+    key = svc.month_key(y, m)
+    rows = await svc.closed_rows(db, key, team)
+    if rows:
+        return {"month": key, "closed": True, "reps": _sorted([svc.row_card(r) for r in rows])}
     cards = await svc.compute_month(db, y, m, team, today_baghdad())
-    return {"month": svc.month_key(y, m), "closed": False, "reps": _sorted(list(cards.values()))}
+    return {"month": key, "closed": False, "reps": _sorted(list(cards.values()))}
+
+
+@router.post("/close")
+async def close_month(month: str, db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
+    """Freeze a past month now (normally the job does it on day 3 of the next month)."""
+    await require_admin(db, current_user, strict=True)
+    y, m = _month(month)
+    today = today_baghdad()
+    if not closeable(y, m, today, await svc.company_settings(db)):
+        raise HTTPException(status_code=422, detail="الشهر لسه ما انقفل")
+    return {"month": svc.month_key(y, m), "written": await svc.close_month(db, y, m, today)}
+
+
+@router.get("/reps/{rep_id}")
+async def rep_detail(rep_id: int, months: int = Query(6, ge=1, le=24), db: AsyncSession = Depends(get_db),
+                     current_user: UserResponse = Depends(get_current_user)):
+    """The rep's live card for this month and his frozen months, newest first."""
+    _, team = await _viewer(db, current_user)
+    _in_team(team, rep_id)
+    await _rep_or_404(db, rep_id)
+    today = today_baghdad()
+    current = (await svc.compute_month(db, today.year, today.month, [rep_id], today)).get(rep_id)
+    history = [svc.row_card(r) for r in (await svc.closed_rows(db, None, [rep_id]))[:months]]
+    return {"current": current, "history": history}
 
 
 async def _scope_areas(db: AsyncSession, team: Optional[List[int]]) -> Optional[set]:

@@ -3,10 +3,14 @@ frozen month snapshots. The arithmetic lives in services/scorecard_math.py.
 Spec: docs/superpowers/specs/2026-12-02-rep-scorecard-design.md."""
 from __future__ import annotations
 
+import asyncio
+import json
+import logging
 from datetime import date, datetime, timedelta, timezone
 from typing import Dict, Iterable, List, Optional
 
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from models.activity_logs import Activity_logs
@@ -22,13 +26,14 @@ from models.representative_areas import Representative_areas
 from models.representatives import Representatives
 from services import cycle_plan
 from services.coaching_brief import COUNTED_ORDER_STATUSES, month_bounds
-from services.coaching_insights import DONE_STATUSES, _printed_day, month_achievement
+from services.coaching_insights import DONE_STATUSES, _printed_day, month_achievement, today_baghdad
 from services.customer_classification import classify, pharmacy_auto
 from services.cycle_day import distance_m, month_adherence
 from services.scorecard_math import (
-    DEFAULTS, OVERRIDABLE, coerce, effective, gps_score, multiplier, returns_score, score_card, shelf_score,
+    DEFAULTS, OVERRIDABLE, closeable, coerce, effective, gps_score, multiplier, returns_score, score_card, shelf_score,
 )
 
+logger = logging.getLogger(__name__)
 _ready = False
 
 
@@ -320,6 +325,73 @@ async def compute_month(db: AsyncSession, year: int, month: int, rep_ids: Option
                      "inputs": {"commercial": commercial[r.id]["inputs"], "field": field[r.id]["inputs"],
                                 "dv": dv[r.id]["inputs"], "integrity": integrity[r.id]["inputs"]}}
     return out
+
+
+# ---------------------------------------------------------------- frozen months
+
+def prev_month(year: int, month: int) -> tuple[int, int]:
+    return (year - 1, 12) if month == 1 else (year, month - 1)
+
+
+def row_card(row: RepScorecards) -> dict:
+    return {**json.loads(row.card_json), "live": False, "closed_at": row.closed_at.isoformat() if row.closed_at else None}
+
+
+async def closed_rows(db: AsyncSession, month: Optional[str] = None, rep_ids: Optional[Iterable[int]] = None) -> List[RepScorecards]:
+    await ensure_tables(db)
+    q = select(RepScorecards)
+    if month is not None:
+        q = q.where(RepScorecards.month == month)
+    if rep_ids is not None:
+        q = q.where(RepScorecards.representative_id.in_(list(rep_ids) or [-1]))
+    return list((await db.execute(q.order_by(RepScorecards.month.desc()))).scalars().all())
+
+
+async def close_month(db: AsyncSession, year: int, month: int, today: date) -> int:
+    """Freeze the month for every scored rep that has no row yet; rows already written stay as they are."""
+    key = month_key(year, month)
+    have = {r.representative_id for r in await closed_rows(db, key)}
+    cards = await compute_month(db, year, month, None, today)
+    settings = await settings_for(db, list(cards))
+    written = 0
+    for rid, card in cards.items():
+        if rid in have:
+            continue
+        frozen = {**card, "live": False}
+        db.add(RepScorecards(representative_id=rid, month=key, total=card.get("total"), status=card["status"],
+                             card_json=json.dumps(frozen, ensure_ascii=False, default=str),
+                             settings_json=json.dumps(settings.get(rid, {}), ensure_ascii=False),
+                             computed_at=now_utc(), closed_at=now_utc()))
+        written += 1
+    try:
+        await db.commit()
+    except IntegrityError:  # another worker closed it at the same moment
+        await db.rollback()
+        return 0
+    return written
+
+
+async def run_closing(db: AsyncSession, today: date) -> int:
+    """Close last month once its closing day has come (day ``close_after_days``, Baghdad)."""
+    y, m = prev_month(today.year, today.month)
+    if not closeable(y, m, today, await company_settings(db)):
+        return 0
+    if await closed_rows(db, month_key(y, m)):
+        return 0
+    return await close_month(db, y, m, today)
+
+
+async def loop(session_maker, first_delay: int = 90, every: int = 3600) -> None:
+    await asyncio.sleep(first_delay)
+    while True:
+        try:
+            async with session_maker() as db:
+                n = await run_closing(db, today_baghdad())
+                if n:
+                    logger.info("rep scorecard: closed last month for %d reps", n)
+        except Exception:
+            logger.exception("rep scorecard loop")
+        await asyncio.sleep(every)
 
 
 def log_change(db: AsyncSession, rep_id: Optional[int], key: str, old, new, user_id: str, user_name: str) -> None:

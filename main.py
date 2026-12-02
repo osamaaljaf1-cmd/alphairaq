@@ -103,10 +103,19 @@ async def lifespan(app: FastAPI):
     if os.environ.get("SMART_REPORTS_JOB", "1") != "0" and db_manager.async_session_maker is not None:
         report_task = asyncio.create_task(report_loop(db_manager.async_session_maker))
 
+    # rep scorecard: last month is frozen on day 3 of the new month (services/rep_scorecard.py)
+    from services.rep_scorecard import loop as scorecard_loop
+
+    scorecard_task = None
+    if os.environ.get("SCORECARD_JOB", "1") != "0" and db_manager.async_session_maker is not None:
+        scorecard_task = asyncio.create_task(scorecard_loop(db_manager.async_session_maker))
+
     logger.info("=== Application startup completed successfully ===")
     yield
     if report_task is not None:
         report_task.cancel()
+    if scorecard_task is not None:
+        scorecard_task.cancel()
     # MODULE_SHUTDOWN_START
     await close_database()
     # MODULE_SHUTDOWN_END
