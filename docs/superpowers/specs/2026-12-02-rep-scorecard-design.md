@@ -123,11 +123,31 @@ counts toward a PIP (your call).
 - An admin can trigger closing of a past month that has no row yet (first deploy: close the months
   since the rep's first visit, up to 3 back).
 
-### Settings (admin)
-Weights of pillars and sub-scores, thresholds (80/65), gate (75 → 70), multipliers (1.0/1.2/1.5),
-GPS radius 150 m, shelf target 30 %, `reach_tiers`, `close_after_days`. Table
-`rep_scorecard_settings` (key/value, like `report_settings`). Changing settings never touches closed
-months.
+### Settings: company-wide, with per-rep overrides (owner decision, 2026-12-02)
+Every rep is scored on **his own effective settings** = the company settings, with his override for
+each key that has one.
+
+- **Company settings (admin only)**, table `rep_scorecard_settings` (key/value, like
+  `report_settings`): every key below.
+- **Per-rep overrides**, table `rep_scorecard_overrides` (representative_id, key, value, set_by,
+  set_at): set by the admin, or by a manager with `can_edit` on `rep_evaluation` for reps in his scope
+  (`get_customer_scope`). Only these keys can be overridden:
+  - pillar weights (4) and sub-score weights inside each pillar;
+  - shelf target % (30), GPS radius m (150), `reach_tiers` (A,B);
+  - collection gate threshold (75) and cap (70).
+- **Company-wide only, never per rep** (the same ruler for everyone, so no manager can shield or
+  push a single rep): status thresholds (80 / 65), PIP triggers (2 months < 65; 3 months target
+  < 60 %), PIP length (60 d), territory multipliers (1.0 / 1.2 / 1.5), `close_after_days`.
+- Validation: pillar weights sum to 100, and the sub-weights of each pillar sum to 100. Otherwise
+  the save is refused with the reason.
+- **Change log**, table `rep_scorecard_setting_log`: who, rep (or «الكل»), key, old → new, when.
+  Shown in the settings dialog. The termination report lists the changes that touched that rep.
+- A change applies to the **open month only**. A closed snapshot keeps the effective settings it
+  was computed with (stored in the row).
+- UI: one settings dialog with a scope picker «كل المندوبين» / one rep. For a rep, each field shows
+  the company value beside it, a changed field is highlighted, and «↺ رجّع للعام» deletes the
+  override. Reps with any override carry a «إعدادات خاصة» badge in the scorecard list.
+- Area difficulty stays per **area**. Targets and daily visits stay per rep where they already live.
 
 ### Territory difficulty
 New table `area_difficulty` (area_id, level, set_by, set_at). Set from the scorecard tab by admin or
