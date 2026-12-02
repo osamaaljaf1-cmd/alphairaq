@@ -15,7 +15,8 @@ from models.areas import Areas
 from models.rep_scorecard import AreaDifficulty, RepScorecardOverrides, RepScorecardSettingLog, RepScorecardSettings
 from models.representatives import Representatives
 from routers.coaching import _display_name
-from routers.coaching_insights import _viewer
+from routers.coaching_insights import _month, _viewer
+from services.coaching_insights import today_baghdad
 from schemas.auth import UserResponse
 from services import rep_scorecard as svc
 from services.access import require_admin
@@ -166,6 +167,23 @@ async def settings_log(rep_id: Optional[int] = None, db: AsyncSession = Depends(
     rows = (await db.execute(q.order_by(RepScorecardSettingLog.id.desc()).limit(100))).scalars().all()
     return [{"rep_id": r.representative_id, "key": r.key, "old": r.old, "new": r.new, "user_name": r.user_name,
              "at": r.at.isoformat() if r.at else None} for r in rows]
+
+
+STATUS_ORDER = {"red": 0, "yellow": 1, "green": 2, "insufficient": 3, "excluded": 4}
+
+
+def _sorted(cards: List[dict]) -> List[dict]:
+    return sorted(cards, key=lambda c: (STATUS_ORDER.get(c["status"], 5) >= 3, c["total"] if c["total"] is not None else 999, c["rep_name"] or ""))
+
+
+@router.get("/month")
+async def month_cards(month: Optional[str] = None, db: AsyncSession = Depends(get_db),
+                      current_user: UserResponse = Depends(get_current_user)):
+    """Every rep's card for the month: the frozen rows of a closed month, else computed live."""
+    _, team = await _viewer(db, current_user)
+    y, m = _month(month)
+    cards = await svc.compute_month(db, y, m, team, today_baghdad())
+    return {"month": svc.month_key(y, m), "closed": False, "reps": _sorted(list(cards.values()))}
 
 
 async def _scope_areas(db: AsyncSession, team: Optional[List[int]]) -> Optional[set]:

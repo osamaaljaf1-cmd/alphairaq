@@ -3,14 +3,17 @@ frozen month snapshots. The arithmetic lives in services/scorecard_math.py.
 Spec: docs/superpowers/specs/2026-12-02-rep-scorecard-design.md."""
 from __future__ import annotations
 
-from datetime import datetime, timezone
-from typing import Dict, Iterable, Optional
+from datetime import date, datetime, timedelta, timezone
+from typing import Dict, Iterable, List, Optional
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from models.products import Products
 from models.rep_scorecard import AreaDifficulty, RepScorecardOverrides, RepScorecards, RepScorecardSettingLog, RepScorecardSettings
-from services.scorecard_math import DEFAULTS, OVERRIDABLE, coerce, effective
+from models.representatives import Representatives
+from services.coaching_insights import month_achievement
+from services.scorecard_math import DEFAULTS, OVERRIDABLE, coerce, effective, score_card
 
 _ready = False
 
@@ -77,6 +80,82 @@ async def area_levels(db: AsyncSession, area_ids: Optional[Iterable[int]] = None
     if area_ids is not None:
         q = q.where(AreaDifficulty.area_id.in_(list(area_ids) or [-1]))
     return dict((await db.execute(q)).all())
+
+
+SALES_ROLES = ("rep", "sales")
+SCORED_ROLES = SALES_ROLES + ("scientific",)
+SUBS = ("target", "focus", "collection", "reach", "frequency", "adherence", "dv", "gps", "shelf", "returns")
+
+
+def month_key(year: int, month: int) -> str:
+    return f"{year:04d}-{month:02d}"
+
+
+def month_days(year: int, month: int) -> tuple[date, date]:
+    first = date(year, month, 1)
+    nxt = date(year + (month == 12), month % 12 + 1, 1)
+    return first, nxt - timedelta(days=1)
+
+
+async def scored_reps(db: AsyncSession, rep_ids: Optional[Iterable[int]] = None) -> List[Representatives]:
+    q = select(Representatives).where(Representatives.role.in_(SCORED_ROLES))
+    if rep_ids is not None:
+        q = q.where(Representatives.id.in_(list(rep_ids) or [-1]))
+    return list((await db.execute(q.order_by(Representatives.id))).scalars().all())
+
+
+async def _commercial(db: AsyncSession, reps: List[Representatives], year: int, month: int) -> Dict[int, dict]:
+    """Per rep: raw target / focus / collection and what they came from."""
+    from routers.reports import _appointments_kept  # the Smart Report's own measure
+
+    ach = await month_achievement(db, year, month)
+    pids = {p for t in ach["qty_targets"].values() for p in t}
+    products = {pid: (name, price or 0.0) for pid, name, price in (await db.execute(
+        select(Products.id, Products.name, Products.price).where(Products.id.in_(pids or {-1})))).all()}
+    first, last = month_days(year, month)
+    out: Dict[int, dict] = {}
+    for r in reps:
+        a = ach["reps"].get(r.id, {})
+        targets = ach["qty_targets"].get(r.id, {})
+        value = sum(q * products.get(p, ("", 0.0))[1] for p, q in targets.items())
+        focus = None
+        if targets and value > 0:
+            focus = sum((ach["products"].get(p, {}).get(r.id) or 0.0) * q * products.get(p, ("", 0.0))[1]
+                        for p, q in targets.items()) / value
+        appts = await _appointments_kept(db, r, first, last)
+        out[r.id] = {
+            "raw": {"target": a.get("target_pct"), "focus": focus, "collection": appts["pct"]},
+            "inputs": {
+                "target_amount": a.get("target_amount"), "net_sales": round(a.get("net_sales") or 0.0, 2),
+                "products": [{"id": p, "name": products.get(p, ("", 0))[0], "target_qty": q,
+                              "pct": ach["products"].get(p, {}).get(r.id)} for p, q in targets.items()],
+                "appointments": {"due": appts["due"], "kept": appts["kept"]},
+            },
+        }
+    return out
+
+
+async def compute_month(db: AsyncSession, year: int, month: int, rep_ids: Optional[Iterable[int]], today: date) -> Dict[int, dict]:
+    """The live card of every scored rep for the month (nothing is stored here)."""
+    reps = await scored_reps(db, rep_ids)
+    settings = await settings_for(db, [r.id for r in reps])
+    overrides = await rep_overrides(db, [r.id for r in reps])
+    sales = [r for r in reps if r.role in SALES_ROLES]
+    commercial = await _commercial(db, sales, year, month)
+    out: Dict[int, dict] = {}
+    for r in reps:
+        base = {"representative_id": r.id, "rep_name": r.name, "role": r.role, "month": month_key(year, month),
+                "overridden": bool(overrides.get(r.id)), "live": True}
+        if r.role not in SALES_ROLES:
+            out[r.id] = {**base, "status": "excluded", "total": None, "pillars": {}, "subs": {}, "inputs": {},
+                         "multiplier": 1.0, "gate_applied": False, "weight_present": 0.0}
+            continue
+        raw = {k: None for k in SUBS}
+        raw.update(commercial[r.id]["raw"])
+        mult = 1.0
+        card = score_card(raw, mult, settings[r.id])
+        out[r.id] = {**base, **card, "multiplier": mult, "inputs": {"commercial": commercial[r.id]["inputs"]}}
+    return out
 
 
 def log_change(db: AsyncSession, rep_id: Optional[int], key: str, old, new, user_id: str, user_name: str) -> None:
