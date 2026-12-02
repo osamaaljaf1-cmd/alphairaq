@@ -1,6 +1,7 @@
 """Rep scorecard API (permission page "rep_evaluation", never reps): settings with per-rep
 overrides and their log, area difficulty. A manager works on his own team; other roles with the page
 see everyone. Spec: docs/superpowers/specs/2026-12-02-rep-scorecard-design.md."""
+import json
 import logging
 from typing import Any, Dict, List, Optional
 
@@ -15,7 +16,7 @@ from models.areas import Areas
 from models.rep_scorecard import AreaDifficulty, RepScorecardOverrides, RepScorecardSettingLog, RepScorecardSettings
 from models.representatives import Representatives
 from routers.coaching import _display_name
-from routers.coaching_insights import _month, _viewer
+from routers.coaching_insights import _managers_of, _month, _viewer
 from services.coaching_insights import today_baghdad
 from schemas.auth import UserResponse
 from services import rep_scorecard as svc
@@ -212,6 +213,31 @@ async def rep_detail(rep_id: int, months: int = Query(6, ge=1, le=24), db: Async
     current = (await svc.compute_month(db, today.year, today.month, [rep_id], today)).get(rep_id)
     history = [svc.row_card(r) for r in (await svc.closed_rows(db, None, [rep_id]))[:months]]
     return {"current": current, "history": history}
+
+
+@router.get("/warnings")
+async def warnings(db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
+    """The one warning list (dashboard + page): red and yellow reps of the latest closed month,
+    and the reps red so far this month (marked live). Replaces the coaching-effect warnings."""
+    _, team = await _viewer(db, current_user)
+    managers = await _managers_of(db)
+    out = []
+    rows = await svc.closed_rows(db, None, team)
+    if rows:
+        latest = rows[0].month
+        for r in rows:
+            if r.month == latest and r.status in ("red", "yellow"):
+                name = json.loads(r.card_json).get("rep_name")
+                out.append({"representative_id": r.representative_id, "rep_name": name, "manager_name": managers.get(r.representative_id),
+                            "status": r.status, "total": r.total, "month": r.month, "live": False})
+    today = today_baghdad()
+    for c in (await svc.compute_month(db, today.year, today.month, team, today)).values():
+        if c["status"] == "red":
+            out.append({"representative_id": c["representative_id"], "rep_name": c["rep_name"],
+                        "manager_name": managers.get(c["representative_id"]), "status": "red", "total": c["total"],
+                        "month": c["month"], "live": True})
+    out.sort(key=lambda w: (STATUS_ORDER.get(w["status"], 5), w["live"], w["total"] if w["total"] is not None else 999))
+    return out
 
 
 async def _scope_areas(db: AsyncSession, team: Optional[List[int]]) -> Optional[set]:
