@@ -1,0 +1,207 @@
+"""Rep scorecard API (permission page "rep_evaluation", never reps): settings with per-rep
+overrides and their log, area difficulty. A manager works on his own team; other roles with the page
+see everyone. Spec: docs/superpowers/specs/2026-12-02-rep-scorecard-design.md."""
+import logging
+from typing import Any, Dict, List, Optional
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from core.database import get_db
+from dependencies.auth import get_current_user
+from models.areas import Areas
+from models.rep_scorecard import AreaDifficulty, RepScorecardOverrides, RepScorecardSettingLog, RepScorecardSettings
+from models.representatives import Representatives
+from routers.coaching import _display_name
+from routers.coaching_insights import _viewer
+from schemas.auth import UserResponse
+from services import rep_scorecard as svc
+from services.access import require_admin
+from services.area_scope import _areas_for_reps
+from services.permission_check import has_permission
+from services.scorecard_math import DEFAULTS, LEVELS, OVERRIDABLE, coerce, effective, validate
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter(prefix="/api/v1/rep-scorecard", tags=["rep-scorecard"])
+PAGE = "rep_evaluation"
+
+
+async def _editor(db: AsyncSession, user: UserResponse) -> tuple[Optional[str], Optional[List[int]]]:
+    """(role, team) of a caller who may change a rep's settings or an area's difficulty."""
+    role, team = await _viewer(db, user)
+    if role not in (None, "admin") and not await has_permission(db, role, PAGE, "edit"):
+        raise HTTPException(status_code=403, detail="ما عندك صلاحية تعديل إعدادات التقييم")
+    return role, team
+
+
+def _in_team(team: Optional[List[int]], rep_id: int) -> None:
+    if team is not None and rep_id not in team:
+        raise HTTPException(status_code=403, detail="هذا المندوب ليس من فريقك")
+
+
+def _plain(s: dict) -> dict:
+    return {k: (svc.show(v) if k in ("reach_tiers",) else v) for k, v in s.items()}
+
+
+async def _rep_or_404(db: AsyncSession, rep_id: int) -> Representatives:
+    rep = (await db.execute(select(Representatives).where(Representatives.id == rep_id))).scalars().first()
+    if rep is None:
+        raise HTTPException(status_code=404, detail="المندوب غير موجود")
+    return rep
+
+
+@router.get("/settings")
+async def get_settings(rep_id: Optional[int] = None, db: AsyncSession = Depends(get_db),
+                       current_user: UserResponse = Depends(get_current_user)):
+    _, team = await _viewer(db, current_user)
+    company = await svc.company_settings(db)
+    overrides: Dict[str, Any] = {}
+    if rep_id is not None:
+        _in_team(team, rep_id)
+        overrides = (await svc.rep_overrides(db, [rep_id])).get(rep_id, {})
+    return {"company": _plain(company), "overrides": overrides, "effective": _plain(effective(company, overrides)),
+            "overridable": sorted(OVERRIDABLE)}
+
+
+class SettingsIn(BaseModel):
+    rep_id: Optional[int] = None
+    values: Dict[str, Any]
+
+
+async def _apply(db: AsyncSession, current_user: UserResponse, rep_id: Optional[int], values: Dict[str, Any]) -> dict:
+    """Write company settings (rep_id None) or one rep's overrides; a null value removes the
+    company value (back to the default) or the override (back to the company's)."""
+    unknown = [k for k in values if k not in DEFAULTS]
+    if unknown:
+        raise HTTPException(status_code=422, detail="إعداد غير معروف: " + "، ".join(unknown))
+    try:
+        parsed = {k: (None if v is None or v == "" else coerce(k, v)) for k, v in values.items()}
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=422, detail="قيمة غير صحيحة")
+    company = await svc.company_settings(db)
+    user_name = await _display_name(db, str(current_user.id))
+    if rep_id is None:
+        await require_admin(db, current_user)
+        new_company = dict(company)
+        for k, v in parsed.items():
+            new_company[k] = DEFAULTS[k] if v is None else v
+        errors = validate(new_company)
+        if errors:
+            raise HTTPException(status_code=422, detail=" — ".join(errors))
+        rows = {r.key: r for r in (await db.execute(select(RepScorecardSettings))).scalars().all()}
+        for k, v in parsed.items():
+            if svc.show(company[k]) == svc.show(new_company[k]):
+                continue
+            svc.log_change(db, None, k, company[k], new_company[k], str(current_user.id), user_name)
+            if v is None:
+                if k in rows:
+                    await db.delete(rows[k])
+            elif k in rows:
+                rows[k].value = svc.show(v)
+            else:
+                db.add(RepScorecardSettings(key=k, value=svc.show(v)))
+        await db.commit()
+        return {"ok": True}
+
+    _, team = await _editor(db, current_user)
+    await _rep_or_404(db, rep_id)
+    _in_team(team, rep_id)
+    company_only = [k for k in parsed if k not in OVERRIDABLE]
+    if company_only:
+        raise HTTPException(status_code=422, detail="هذي الإعدادات عامة لكل المندوبين وما تتغير لمندوب واحد: " + "، ".join(company_only))
+    current = (await svc.rep_overrides(db, [rep_id])).get(rep_id, {})
+    new = dict(current)
+    for k, v in parsed.items():
+        if v is None:
+            new.pop(k, None)
+        else:
+            new[k] = v
+    errors = validate(effective(company, new))
+    if errors:
+        raise HTTPException(status_code=422, detail=" — ".join(errors))
+    rows = {r.key: r for r in (await db.execute(select(RepScorecardOverrides).where(
+        RepScorecardOverrides.representative_id == rep_id))).scalars().all()}
+    for k in parsed:
+        old_v = current.get(k, company[k])
+        new_v = new.get(k, company[k])
+        if k in current and k not in new:
+            await db.delete(rows[k])
+        elif k in new:
+            if k in rows:
+                rows[k].value, rows[k].set_by, rows[k].set_at = svc.show(new[k]), str(current_user.id), svc.now_utc()
+            else:
+                db.add(RepScorecardOverrides(representative_id=rep_id, key=k, value=svc.show(new[k]),
+                                             set_by=str(current_user.id), set_at=svc.now_utc()))
+        if svc.show(old_v) != svc.show(new_v) or (k in current) != (k in new):
+            svc.log_change(db, rep_id, k, old_v, new_v, str(current_user.id), user_name)
+    await db.commit()
+    return {"ok": True}
+
+
+@router.put("/settings")
+async def put_settings(data: SettingsIn, db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
+    return await _apply(db, current_user, data.rep_id, data.values)
+
+
+@router.delete("/settings/override")
+async def delete_override(rep_id: int, key: str, db: AsyncSession = Depends(get_db),
+                          current_user: UserResponse = Depends(get_current_user)):
+    return await _apply(db, current_user, rep_id, {key: None})
+
+
+@router.get("/settings/log")
+async def settings_log(rep_id: Optional[int] = None, db: AsyncSession = Depends(get_db),
+                       current_user: UserResponse = Depends(get_current_user)):
+    _, team = await _viewer(db, current_user)
+    await svc.ensure_tables(db)
+    q = select(RepScorecardSettingLog)
+    if rep_id is None:
+        q = q.where(RepScorecardSettingLog.representative_id.is_(None))
+    else:
+        _in_team(team, rep_id)
+        q = q.where(RepScorecardSettingLog.representative_id == rep_id)
+    rows = (await db.execute(q.order_by(RepScorecardSettingLog.id.desc()).limit(100))).scalars().all()
+    return [{"rep_id": r.representative_id, "key": r.key, "old": r.old, "new": r.new, "user_name": r.user_name,
+             "at": r.at.isoformat() if r.at else None} for r in rows]
+
+
+async def _scope_areas(db: AsyncSession, team: Optional[List[int]]) -> Optional[set]:
+    return None if team is None else await _areas_for_reps(db, team)
+
+
+@router.get("/area-difficulty")
+async def get_area_difficulty(db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
+    _, team = await _viewer(db, current_user)
+    allowed = await _scope_areas(db, team)
+    q = select(Areas.id, Areas.name)
+    if allowed is not None:
+        q = q.where(Areas.id.in_(allowed or {-1}))
+    levels = await svc.area_levels(db)
+    return [{"id": aid, "name": name, "level": levels.get(aid, "mature")} for aid, name in (await db.execute(q.order_by(Areas.name))).all()]
+
+
+class AreaLevelIn(BaseModel):
+    area_id: int
+    level: str
+
+
+@router.put("/area-difficulty")
+async def put_area_difficulty(data: AreaLevelIn, db: AsyncSession = Depends(get_db),
+                              current_user: UserResponse = Depends(get_current_user)):
+    if data.level not in LEVELS:
+        raise HTTPException(status_code=422, detail="المستوى لازم يكون: مستقرة أو نامية أو صعبة")
+    _, team = await _editor(db, current_user)
+    allowed = await _scope_areas(db, team)
+    if allowed is not None and data.area_id not in allowed:
+        raise HTTPException(status_code=403, detail="هذي المنطقة مو ضمن فريقك")
+    await svc.ensure_tables(db)
+    row = (await db.execute(select(AreaDifficulty).where(AreaDifficulty.area_id == data.area_id))).scalars().first()
+    if row is None:
+        db.add(AreaDifficulty(area_id=data.area_id, level=data.level, set_by=str(current_user.id), set_at=svc.now_utc()))
+    else:
+        row.level, row.set_by, row.set_at = data.level, str(current_user.id), svc.now_utc()
+    await db.commit()
+    return {"ok": True}
