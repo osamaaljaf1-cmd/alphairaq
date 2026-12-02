@@ -1,0 +1,185 @@
+"""The rep scorecard's arithmetic, kept apart from the database so it can be tested alone.
+
+Raw sub-scores are percentages (uncapped, None = no data). A card is built in this order:
+1. target, focus and reach are multiplied by the rep's territory difficulty;
+2. every sub-score is capped to 0-100;
+3. the collection gate caps target and focus when collection is below the threshold;
+4. missing sub-scores give their weight to the rest of their pillar, missing pillars to the others;
+5. too little weight left -> "insufficient" (never red).
+Spec: docs/superpowers/specs/2026-12-02-rep-scorecard-design.md."""
+from __future__ import annotations
+
+from datetime import date
+from typing import Optional
+
+DEFAULTS: dict = {
+    # pillars and their sub-scores (each group sums to 100)
+    "w_commercial": 50.0, "w_field": 25.0, "w_dv": 15.0, "w_integrity": 10.0,
+    "sw_target": 60.0, "sw_focus": 20.0, "sw_collection": 20.0,
+    "sw_reach": 40.0, "sw_frequency": 30.0, "sw_adherence": 30.0,
+    "sw_gps": 50.0, "sw_shelf": 25.0, "sw_returns": 25.0,
+    # status
+    "green_min": 80.0, "yellow_min": 65.0, "min_weight": 60.0,
+    # collection gate: collection below the threshold caps the sales sub-scores
+    "gate_threshold": 75.0, "gate_cap": 70.0,
+    # territory difficulty
+    "mult_mature": 1.0, "mult_developing": 1.2, "mult_emerging": 1.5,
+    # measures
+    "gps_radius_m": 150.0, "shelf_target_pct": 30.0, "reach_tiers": "A,B",
+    "close_after_days": 3.0,
+    # PIP (phase 3)
+    "pip_low_months": 2.0, "pip_low_total": 65.0, "pip_target_months": 3.0, "pip_target_pct": 60.0, "pip_days": 60.0,
+}
+TEXT_KEYS = frozenset({"reach_tiers"})
+
+PILLARS: dict[str, tuple[str, dict[str, Optional[str]]]] = {
+    "commercial": ("w_commercial", {"target": "sw_target", "focus": "sw_focus", "collection": "sw_collection"}),
+    "field": ("w_field", {"reach": "sw_reach", "frequency": "sw_frequency", "adherence": "sw_adherence"}),
+    "dv": ("w_dv", {"dv": None}),
+    "integrity": ("w_integrity", {"gps": "sw_gps", "shelf": "sw_shelf", "returns": "sw_returns"}),
+}
+PILLAR_LABELS = {"commercial": "المبيعات والتحصيل", "field": "الميدان والتغطية", "dv": "الدبل فيزيت", "integrity": "النزاهة والتدقيق"}
+
+OVERRIDABLE = frozenset(
+    {w for w, _ in PILLARS.values()}
+    | {sw for _, subs in PILLARS.values() for sw in subs.values() if sw}
+    | {"gps_radius_m", "shelf_target_pct", "reach_tiers", "gate_threshold", "gate_cap"}
+)
+MULTIPLIED = ("target", "focus", "reach")
+GATED = ("target", "focus")
+LEVELS = ("mature", "developing", "emerging")
+
+
+def coerce(key: str, value):
+    """A stored setting (text in the database) as the value the arithmetic uses."""
+    if key in TEXT_KEYS:
+        return ",".join(t.strip().upper() for t in str(value).split(",") if t.strip())
+    return float(value)
+
+
+def effective(company: dict, overrides: dict) -> dict:
+    """The company settings with the rep's overrides on the keys a rep may override."""
+    out = dict(company)
+    for k, v in (overrides or {}).items():
+        if k in OVERRIDABLE and v is not None:
+            out[k] = coerce(k, v)
+    return out
+
+
+def validate(s: dict) -> list[str]:
+    errors = []
+    if abs(sum(float(s[w]) for w, _ in PILLARS.values()) - 100) > 0.01:
+        errors.append("مجموع أوزان المحاور لازم يكون 100")
+    for name, (_, subs) in PILLARS.items():
+        keys = [sw for sw in subs.values() if sw]
+        if keys and abs(sum(float(s[k]) for k in keys) - 100) > 0.01:
+            errors.append(f"مجموع الأوزان الداخلية لمحور {PILLAR_LABELS[name]} لازم يكون 100")
+    for k in ("green_min", "yellow_min", "min_weight", "gate_threshold", "gate_cap", "shelf_target_pct"):
+        if not 0 <= float(s[k]) <= 100:
+            errors.append(f"القيمة {k} لازم تكون بين 0 و 100")
+    if float(s["yellow_min"]) >= float(s["green_min"]):
+        errors.append("حد الأصفر لازم يكون أقل من حد الأخضر")
+    if float(s["gps_radius_m"]) <= 0:
+        errors.append("مسافة GPS لازم تكون أكبر من صفر")
+    tiers = [t for t in str(s["reach_tiers"]).split(",") if t]
+    if not tiers or any(t not in ("A", "B", "C") for t in tiers):
+        errors.append("فئات التغطية لازم تكون من A و B و C")
+    for k in ("mult_mature", "mult_developing", "mult_emerging"):
+        if float(s[k]) <= 0:
+            errors.append("معامل الصعوبة لازم يكون أكبر من صفر")
+            break
+    return errors
+
+
+def _r(v: float) -> float:
+    return round(v + 0.0, 1)
+
+
+def gps_score(matched: int, total: int) -> Optional[float]:
+    return _r(matched / total * 100) if total else None
+
+
+def shelf_score(with_count: int, visits: int, target_pct: float) -> Optional[float]:
+    if not visits:
+        return None
+    if target_pct <= 0:
+        return 100.0
+    return _r(min(100.0, with_count / visits * 100 / target_pct * 100))
+
+
+def returns_score(rate: Optional[float], company_rate: Optional[float]) -> Optional[float]:
+    if rate is None or company_rate is None:
+        return None
+    if company_rate <= 0:
+        return 100.0 if rate <= 0 else 0.0
+    if rate <= company_rate:
+        return 100.0
+    if rate >= 2 * company_rate:
+        return 0.0
+    return _r((2 * company_rate - rate) / company_rate * 100)
+
+
+def multiplier(levels: dict[int, str], accounts: dict[int, int], s: dict) -> float:
+    """The rep's territory difficulty: his areas' multipliers weighted by their targeted accounts."""
+    total = sum(n for n in accounts.values() if n > 0)
+    if not total:
+        return 1.0
+    weighted = sum(float(s[f"mult_{levels.get(a, 'mature')}"]) * n for a, n in accounts.items() if n > 0)
+    return round(weighted / total, 3)
+
+
+def status_of(total: Optional[float], weight_present: float, s: dict) -> str:
+    if total is None or weight_present < float(s["min_weight"]):
+        return "insufficient"
+    if total >= float(s["green_min"]):
+        return "green"
+    if total >= float(s["yellow_min"]):
+        return "yellow"
+    return "red"
+
+
+def score_card(raw: dict[str, Optional[float]], mult: float, s: dict) -> dict:
+    scores: dict[str, Optional[float]] = {}
+    for _, subs in PILLARS.values():
+        for key in subs:
+            v = raw.get(key)
+            if v is None:
+                scores[key] = None
+                continue
+            v = float(v) * (mult if key in MULTIPLIED else 1.0)
+            scores[key] = max(0.0, min(100.0, v))
+    collection = raw.get("collection")
+    gate = collection is not None and float(collection) < float(s["gate_threshold"])
+    if gate:
+        for key in GATED:
+            if scores[key] is not None:
+                scores[key] = min(scores[key], float(s["gate_cap"]))
+
+    pillars: dict[str, dict] = {}
+    weight_present = 0.0
+    weighted = 0.0
+    for name, (wkey, subs) in PILLARS.items():
+        present = [(scores[k], float(s[sw]) if sw else 100.0) for k, sw in subs.items() if scores[k] is not None]
+        sub_w = sum(w for _, w in present)
+        if not present or sub_w <= 0:
+            pillars[name] = {"score": None, "weight": float(s[wkey]), "label": PILLAR_LABELS[name]}
+            continue
+        p = sum(v * w for v, w in present) / sub_w
+        pillars[name] = {"score": _r(p), "weight": float(s[wkey]), "label": PILLAR_LABELS[name]}
+        weight_present += float(s[wkey])
+        weighted += p * float(s[wkey])
+    total = _r(weighted / weight_present) if weight_present > 0 else None
+    return {
+        "subs": {k: {"raw": None if raw.get(k) is None else _r(float(raw[k])), "score": None if v is None else _r(v)} for k, v in scores.items()},
+        "pillars": pillars,
+        "total": total,
+        "status": status_of(total, weight_present, s),
+        "gate_applied": gate,
+        "weight_present": weight_present,
+    }
+
+
+def closeable(year: int, month: int, today: date, s: dict) -> bool:
+    """A month closes on day ``close_after_days`` of the next month (Baghdad)."""
+    ny, nm = (year + 1, 1) if month == 12 else (year, month + 1)
+    return today >= date(ny, nm, max(1, int(float(s["close_after_days"]))))
