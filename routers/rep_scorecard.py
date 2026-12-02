@@ -231,7 +231,8 @@ async def warnings(db: AsyncSession = Depends(get_db), current_user: UserRespons
                 out.append({"representative_id": r.representative_id, "rep_name": name, "manager_name": managers.get(r.representative_id),
                             "status": r.status, "total": r.total, "month": r.month, "live": False})
     today = today_baghdad()
-    for c in (await svc.compute_month(db, today.year, today.month, team, today)).values():
+    live_cards = (await svc.compute_month(db, today.year, today.month, team, today)).values() if today.day > svc.LIVE_WARNING_AFTER_DAY else []
+    for c in live_cards:
         if c["status"] == "red":
             out.append({"representative_id": c["representative_id"], "rep_name": c["rep_name"],
                         "manager_name": managers.get(c["representative_id"]), "status": "red", "total": c["total"],

@@ -26,7 +26,7 @@ from models.representative_areas import Representative_areas
 from models.representatives import Representatives
 from services import cycle_plan
 from services.coaching_brief import COUNTED_ORDER_STATUSES, month_bounds
-from services.coaching_insights import DONE_STATUSES, _printed_day, month_achievement, today_baghdad
+from services.coaching_insights import DONE_STATUSES, _printed_day, expected_pct, month_achievement, today_baghdad
 from services.customer_classification import classify, pharmacy_auto
 from services.cycle_day import distance_m, month_adherence
 from services.scorecard_math import (
@@ -104,6 +104,8 @@ async def area_levels(db: AsyncSession, area_ids: Optional[Iterable[int]] = None
 SALES_ROLES = ("rep", "sales")
 SCORED_ROLES = SALES_ROLES + ("scientific",)
 SUBS = ("target", "focus", "collection", "reach", "frequency", "adherence", "dv", "gps", "shelf", "returns")
+PRO_RATA = ("target", "focus", "reach", "frequency")  # volumes that build up over the month
+LIVE_WARNING_AFTER_DAY = 7  # the open month's reds reach the warning list after its first week
 
 
 def month_key(year: int, month: int) -> str:
@@ -306,6 +308,9 @@ async def compute_month(db: AsyncSession, year: int, month: int, rep_ids: Option
     field = await _field(db, sales, year, month, today, settings)
     dv = await _dv(db, sales, year, month, today)
     integrity = await _integrity(db, sales, year, month, settings)
+    # the open month is judged against what the calendar expects by today (as the target page does):
+    # on day 2 a rep cannot have sold a month's target or visited every account
+    share = expected_pct(year, month, today) / 100
     out: Dict[int, dict] = {}
     for r in reps:
         base = {"representative_id": r.id, "rep_name": r.name, "role": r.role, "month": month_key(year, month),
@@ -319,6 +324,11 @@ async def compute_month(db: AsyncSession, year: int, month: int, rep_ids: Option
         raw.update(field[r.id]["raw"])
         raw.update(dv[r.id]["raw"])
         raw.update(integrity[r.id]["raw"])
+        if share < 1:
+            for k in PRO_RATA:
+                if raw[k] is not None:
+                    raw[k] = raw[k] / share if share > 0 else None
+        commercial[r.id]["inputs"]["expected_pct"] = round(share * 100, 1)
         mult = field[r.id]["multiplier"]
         card = score_card(raw, mult, settings[r.id])
         out[r.id] = {**base, **card, "multiplier": mult,
