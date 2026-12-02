@@ -6,21 +6,28 @@ from __future__ import annotations
 from datetime import date, datetime, timedelta, timezone
 from typing import Dict, Iterable, List, Optional
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from models.activity_logs import Activity_logs
 from models.areas import Areas
+from models.coaching import Coaching_sessions
+from models.customer_locations import CustomerLocations as Customer_locations
+from models.orders import Orders
 from models.products import Products
+from models.returns import Returns
+from models.shelf import Shelf_counts
 from models.rep_scorecard import AreaDifficulty, RepScorecardOverrides, RepScorecards, RepScorecardSettingLog, RepScorecardSettings
 from models.representative_areas import Representative_areas
 from models.representatives import Representatives
 from services import cycle_plan
-from services.coaching_brief import month_bounds
-from services.coaching_insights import month_achievement
+from services.coaching_brief import COUNTED_ORDER_STATUSES, month_bounds
+from services.coaching_insights import DONE_STATUSES, _printed_day, month_achievement
 from services.customer_classification import classify, pharmacy_auto
-from services.cycle_day import month_adherence
-from services.scorecard_math import DEFAULTS, OVERRIDABLE, coerce, effective, multiplier, score_card
+from services.cycle_day import distance_m, month_adherence
+from services.scorecard_math import (
+    DEFAULTS, OVERRIDABLE, coerce, effective, gps_score, multiplier, returns_score, score_card, shelf_score,
+)
 
 _ready = False
 
@@ -197,6 +204,93 @@ async def _field(db: AsyncSession, reps: List[Representatives], year: int, month
     return out
 
 
+async def _dv(db: AsyncSession, reps: List[Representatives], year: int, month: int, today: date) -> Dict[int, dict]:
+    """Mean score of the month's done Double Visits; else the latest one within 60 days before the
+    month's end; else nothing. Also the coaching effect (shown, no longer a warning)."""
+    from routers.coaching_insights import _warnings_for
+
+    first, last = month_days(year, month)
+    since = (last - timedelta(days=60)).isoformat()
+    rows = (await db.execute(select(Coaching_sessions.representative_id, Coaching_sessions.session_date, Coaching_sessions.overall_pct).where(
+        Coaching_sessions.representative_id.in_([r.id for r in reps] or [-1]), Coaching_sessions.status.in_(DONE_STATUSES),
+        Coaching_sessions.overall_pct.isnot(None), Coaching_sessions.session_date >= since,
+        Coaching_sessions.session_date <= last.isoformat()))).all()
+    effects = await _warnings_for(db, [r.id for r in reps], today) if reps else {}
+    out: Dict[int, dict] = {}
+    for r in reps:
+        mine = sorted(((d, p) for rid, d, p in rows if rid == r.id), reverse=True)
+        in_month = [p for d, p in mine if d >= first.isoformat()]
+        if in_month:
+            raw, from_month = sum(in_month) / len(in_month), True
+        elif mine:
+            raw, from_month = mine[0][1], False
+        else:
+            raw, from_month = None, False
+        eff = effects.get(r.id)
+        out[r.id] = {"raw": {"dv": raw}, "inputs": {"sessions": len(in_month), "from_month": from_month,
+                                                    "last_session": mine[0][0] if mine else None,
+                                                    "coaching_effect": eff}}
+    return out
+
+
+async def _integrity(db: AsyncSession, reps: List[Representatives], year: int, month: int, settings: Dict[int, dict]) -> Dict[int, dict]:
+    """GPS match against the pharmacy's known location, shelf counts per visit, and the rep's
+    returns rate against the company's over the same month."""
+    start, end = month_bounds(year, month)
+    users = {r.user_id: r.id for r in reps if r.user_id}
+    logs = (await db.execute(select(Activity_logs.id, Activity_logs.user_id, Activity_logs.pharmacy_id, Activity_logs.pharmacy_name,
+                                    Activity_logs.timestamp, Activity_logs.latitude, Activity_logs.longitude).where(
+        Activity_logs.type == "pharmacy_visit", Activity_logs.user_id.in_(list(users) or ["-"]),
+        Activity_logs.timestamp >= start, Activity_logs.timestamp < end))).all()
+    pids = {l.pharmacy_id for l in logs if l.pharmacy_id}
+    spots = {p: (lat, lng) for p, lat, lng in (await db.execute(select(
+        Customer_locations.pharmacy_id, Customer_locations.latitude, Customer_locations.longitude).where(
+        Customer_locations.pharmacy_id.in_(pids or {-1})))).all()}
+    counted = {i for (i,) in (await db.execute(select(Shelf_counts.activity_log_id).where(
+        Shelf_counts.activity_log_id.in_([l.id for l in logs] or [-1])))).all()}
+    # returns: approved returns value / printed sales value, both within the month
+    prices = {i: float(p or 0) for i, p in (await db.execute(select(Products.id, Products.price))).all()}
+    sold: Dict[int, float] = {}
+    for rid, total in (await db.execute(select(Orders.representative_id, func.sum(Orders.total_amount)).where(
+            Orders.status.in_(COUNTED_ORDER_STATUSES), _printed_day() >= start, _printed_day() < end).group_by(Orders.representative_id))).all():
+        if rid is not None:
+            sold[rid] = float(total or 0)
+    returned: Dict[int, float] = {}
+    for rid, product, qty in (await db.execute(select(Returns.representative_id, Returns.product_id, Returns.quantity).where(
+            Returns.status == "approved", Returns.created_at >= start, Returns.created_at < end))).all():
+        if rid is not None:
+            returned[rid] = returned.get(rid, 0.0) + prices.get(product, 0.0) * float(qty or 0)
+    total_sold = sum(sold.values())
+    company_rate = round(sum(returned.values()) / total_sold * 100, 2) if total_sold else None
+    out: Dict[int, dict] = {}
+    for r in reps:
+        s = settings[r.id]
+        mine = [l for l in logs if users.get(l.user_id) == r.id]
+        checked = matched = 0
+        misses = []
+        for l in mine:
+            spot = spots.get(l.pharmacy_id)
+            if spot is None:
+                continue
+            checked += 1
+            dist = None if l.latitude is None or l.longitude is None else distance_m((l.latitude, l.longitude), spot)
+            if dist is not None and dist <= float(s["gps_radius_m"]):
+                matched += 1
+            elif len(misses) < 20:
+                day = cycle_plan.local_day(l.timestamp)
+                misses.append({"date": day.isoformat() if day else None, "pharmacy": l.pharmacy_name,
+                               "distance_m": None if dist is None else round(dist)})
+        with_count = sum(1 for l in mine if l.id in counted)
+        rate = round(returned.get(r.id, 0.0) / sold[r.id] * 100, 2) if sold.get(r.id) else None
+        out[r.id] = {
+            "raw": {"gps": gps_score(matched, checked), "shelf": shelf_score(with_count, len(mine), float(s["shelf_target_pct"])),
+                    "returns": returns_score(rate, company_rate)},
+            "inputs": {"gps_total": checked, "gps_matched": matched, "gps_radius_m": float(s["gps_radius_m"]), "misses": misses,
+                       "shelf_visits": with_count, "visits": len(mine), "returns_rate": rate, "company_rate": company_rate},
+        }
+    return out
+
+
 async def compute_month(db: AsyncSession, year: int, month: int, rep_ids: Optional[Iterable[int]], today: date) -> Dict[int, dict]:
     """The live card of every scored rep for the month (nothing is stored here)."""
     reps = await scored_reps(db, rep_ids)
@@ -205,6 +299,8 @@ async def compute_month(db: AsyncSession, year: int, month: int, rep_ids: Option
     sales = [r for r in reps if r.role in SALES_ROLES]
     commercial = await _commercial(db, sales, year, month)
     field = await _field(db, sales, year, month, today, settings)
+    dv = await _dv(db, sales, year, month, today)
+    integrity = await _integrity(db, sales, year, month, settings)
     out: Dict[int, dict] = {}
     for r in reps:
         base = {"representative_id": r.id, "rep_name": r.name, "role": r.role, "month": month_key(year, month),
@@ -216,10 +312,13 @@ async def compute_month(db: AsyncSession, year: int, month: int, rep_ids: Option
         raw = {k: None for k in SUBS}
         raw.update(commercial[r.id]["raw"])
         raw.update(field[r.id]["raw"])
+        raw.update(dv[r.id]["raw"])
+        raw.update(integrity[r.id]["raw"])
         mult = field[r.id]["multiplier"]
         card = score_card(raw, mult, settings[r.id])
         out[r.id] = {**base, **card, "multiplier": mult,
-                     "inputs": {"commercial": commercial[r.id]["inputs"], "field": field[r.id]["inputs"]}}
+                     "inputs": {"commercial": commercial[r.id]["inputs"], "field": field[r.id]["inputs"],
+                                "dv": dv[r.id]["inputs"], "integrity": integrity[r.id]["inputs"]}}
     return out
 
 
