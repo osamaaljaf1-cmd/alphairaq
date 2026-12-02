@@ -13,6 +13,7 @@ from typing import Dict, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.database import get_db
@@ -88,12 +89,16 @@ async def _require_coach(db: AsyncSession, user: UserResponse, representative_id
 
 async def _load_options(db: AsyncSession, include_inactive: bool = False) -> Dict[str, List[dict]]:
     rows = (await db.execute(select(Coaching_options))).scalars().all()
-    have = {r.kind for r in rows}
-    missing = [(i, d) for i, d in enumerate(DEFAULT_OPTIONS) if d[0] not in have]  # a list added later gets its defaults too
+    have = {(r.kind, r.key) for r in rows}  # an inactive row counts: never revived, never duplicated
+    # a list or a key added later gets its default (e.g. the opening / knowledge / objections criteria)
+    missing = [(i, d) for i, d in enumerate(DEFAULT_OPTIONS) if (d[0], d[1]) not in have]
     if missing:
         for i, (kind, key, label) in missing:
             db.add(Coaching_options(kind=kind, key=key, label=label, sort=i, active=True))
-        await db.commit()
+        try:
+            await db.commit()
+        except IntegrityError:  # another request seeded them at the same moment
+            await db.rollback()
         rows = (await db.execute(select(Coaching_options))).scalars().all()
     out: Dict[str, List[dict]] = {k: [] for k in OPTION_KINDS}
     for r in sorted(rows, key=lambda r: (r.sort, r.id)):
