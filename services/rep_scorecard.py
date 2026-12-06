@@ -15,7 +15,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from models.activity_logs import Activity_logs
 from models.areas import Areas
-from models.coaching import Coaching_sessions
+from models.coaching import Coaching_sessions, Coaching_visits
+from models.smart_alerts import SmartAlerts
 from models.customer_locations import CustomerLocations as Customer_locations
 from models.orders import Orders
 from models.products import Products
@@ -24,13 +25,13 @@ from models.shelf import Shelf_counts
 from models.rep_scorecard import AreaDifficulty, RepScorecardOverrides, RepScorecards, RepScorecardSettingLog, RepScorecardSettings
 from models.representative_areas import Representative_areas
 from models.representatives import Representatives
-from services import cycle_plan
+from services import cycle_plan, report_engine
 from services.coaching_brief import COUNTED_ORDER_STATUSES, month_bounds
 from services.coaching_insights import DONE_STATUSES, _printed_day, expected_pct, month_achievement, today_baghdad
 from services.customer_classification import classify, pharmacy_auto
-from services.cycle_day import distance_m, month_adherence
+from services.cycle_day import daily_target, distance_m, month_adherence
 from services.scorecard_math import (
-    DEFAULTS, OVERRIDABLE, closeable, coerce, effective, gps_score, multiplier, returns_score, score_card, shelf_score,
+    CASES, DEFAULTS, OVERRIDABLE, advise, closeable, coerce, effective, gps_score, multiplier, returns_score, score_card, shelf_score,
 )
 
 logger = logging.getLogger(__name__)
@@ -197,13 +198,19 @@ async def _field(db: AsyncSession, reps: List[Representatives], year: int, month
         visited = sum(1 for pid, _ in targeted if visits.get((r.id, pid)))
         required = sum(cycle_plan.required_per_month(cyc, tiers[pid]) for pid, _ in targeted)
         done = sum(min(visits.get((r.id, pid), 0), cycle_plan.required_per_month(cyc, tiers[pid])) for pid, _ in targeted)
+        by_tier = {t: {"accounts": 0, "visited": 0} for t in ("A", "B", "C")}
+        for pid, _, area in pharmacies:
+            t = tiers.get(pid)
+            if area in mine and t in by_tier:
+                by_tier[t]["accounts"] += 1
+                by_tier[t]["visited"] += 1 if visits.get((r.id, pid)) else 0
         adh = await month_adherence(db, r.id, r.user_id, first, min(last, today))
         out[r.id] = {
             "raw": {"reach": visited / len(targeted) * 100 if targeted else None,
                     "frequency": done / required * 100 if required else None,
                     "adherence": adh["adherence_pct"] if adh["planned"] else 0.0},
             "multiplier": multiplier({a: levels.get(a, "mature") for a in per_area}, per_area, s),
-            "inputs": {"targeted": len(targeted), "visited": visited, "required": required, "done": done,
+            "inputs": {"targeted": len(targeted), "visited": visited, "required": required, "done": done, "by_tier": by_tier,
                        "tiers": sorted(wanted), "planned": adh["planned"], "adherence_pct": adh["adherence_pct"],
                        "areas": [{"id": a, "name": area_names.get(a, ""), "level": levels.get(a, "mature"),
                                   "accounts": per_area.get(a, 0)} for a in sorted(mine)]},
@@ -334,6 +341,112 @@ async def compute_month(db: AsyncSession, year: int, month: int, rep_ids: Option
         out[r.id] = {**base, **card, "multiplier": mult,
                      "inputs": {"commercial": commercial[r.id]["inputs"], "field": field[r.id]["inputs"],
                                 "dv": dv[r.id]["inputs"], "integrity": integrity[r.id]["inputs"]}}
+    return out
+
+
+# ---------------------------------------------------------------- manager advisor (phase 2)
+
+def working_days(first: date, last: date) -> int:
+    """Saturday to Thursday: Friday is the weekly day off."""
+    return sum(1 for i in range((last - first).days + 1) if (first + timedelta(days=i)).weekday() != 4) if last >= first else 0
+
+
+async def _bnp_share(db: AsyncSession, reps: List[Representatives], year: int, month: int) -> Dict[int, Optional[float]]:
+    """Share of each rep's printed sales of the month that went to pharmacies the Smart Report flags
+    as buying without paying (open alert)."""
+    await report_engine.ensure_tables(db)
+    flagged = {i for (i,) in (await db.execute(select(SmartAlerts.subject_id).where(
+        SmartAlerts.kind == "buying_not_paying", SmartAlerts.subject_type == "pharmacy", SmartAlerts.status != "closed"))).all()}
+    start, end = month_bounds(year, month)
+    total: Dict[int, float] = {}
+    bad: Dict[int, float] = {}
+    for rid, pid, amount in (await db.execute(select(Orders.representative_id, Orders.pharmacy_id, Orders.total_amount).where(
+            Orders.representative_id.in_([r.id for r in reps] or [-1]), Orders.status.in_(COUNTED_ORDER_STATUSES),
+            _printed_day() >= start, _printed_day() < end))).all():
+        total[rid] = total.get(rid, 0.0) + float(amount or 0)
+        if pid in flagged:
+            bad[rid] = bad.get(rid, 0.0) + float(amount or 0)
+    return {r.id: (round(bad.get(r.id, 0.0) / total[r.id] * 100, 1) if total.get(r.id) else None) for r in reps}
+
+
+async def _dv_close(db: AsyncSession, reps: List[Representatives], last: date) -> Dict[int, Optional[float]]:
+    """The weaker of closing and negotiation (as %) in the rep's latest done Double Visit within 60 days."""
+    since = (last - timedelta(days=60)).isoformat()
+    latest: Dict[int, int] = {}
+    for sid, rid, d in (await db.execute(select(Coaching_sessions.id, Coaching_sessions.representative_id, Coaching_sessions.session_date).where(
+            Coaching_sessions.representative_id.in_([r.id for r in reps] or [-1]), Coaching_sessions.status.in_(DONE_STATUSES),
+            Coaching_sessions.session_date >= since, Coaching_sessions.session_date <= last.isoformat())
+            .order_by(Coaching_sessions.session_date, Coaching_sessions.id))).all():
+        latest[rid] = sid
+    scores: Dict[int, Dict[str, list]] = {}
+    for sid, role, raw, scanned in (await db.execute(select(Coaching_visits.session_id, Coaching_visits.manager_role,
+                                                             Coaching_visits.scores_json, Coaching_visits.scanned_at).where(
+            Coaching_visits.session_id.in_(list(latest.values()) or [-1])))).all():
+        if role == "model" or scanned is None or not raw:
+            continue
+        for k, v in json.loads(raw).items():
+            if k in ("closing", "negotiation") and isinstance(v, int):
+                scores.setdefault(sid, {}).setdefault(k, []).append(v)
+    out: Dict[int, Optional[float]] = {}
+    for r in reps:
+        per = scores.get(latest.get(r.id, -1), {})
+        means = [sum(v) / len(v) * 20 for v in per.values() if v]
+        out[r.id] = round(min(means), 1) if means else None
+    return out
+
+
+async def advisor(db: AsyncSession, year: int, month: int, rep_ids: Optional[Iterable[int]], today: date) -> List[dict]:
+    """Each sales rep's advisor cases for the month (read live), with the numbers behind them."""
+    from routers.coaching_insights import _managers_of
+    from routers.reports import _no_result
+
+    cards = await compute_month(db, year, month, rep_ids, today)
+    reps = [r for r in await scored_reps(db, list(cards)) if r.role in SALES_ROLES]
+    first, last = month_days(year, month)
+    start, end = month_bounds(year, month)
+    settings = await settings_for(db, [r.id for r in reps])
+    bnp = await _bnp_share(db, reps, year, month)
+    dv_close = await _dv_close(db, reps, last)
+    cyc = await cycle_plan.get_settings(db)
+    rsettings = await report_engine.settings(db)
+    managers = await _managers_of(db)
+    days = working_days(first, min(last, today))
+    history: Dict[int, List[dict]] = {}
+    for row in await closed_rows(db, None, [r.id for r in reps]):
+        if row.month < month_key(year, month) and row.status not in ("insufficient", "excluded"):
+            history.setdefault(row.representative_id, []).append(json.loads(row.card_json))
+    out = []
+    for r in reps:
+        c = cards[r.id]
+        field_in = c["inputs"].get("field", {})
+        tiers = field_in.get("by_tier", {})
+        reach = lambda t: (round(tiers[t]["visited"] / tiers[t]["accounts"] * 100, 1) if tiers.get(t, {}).get("accounts") else None)  # noqa: E731
+        target_day = await daily_target(db, r.id, cyc)
+        visits = c["inputs"].get("integrity", {}).get("visits", 0)
+        nr = await _no_result(db, r, start, end, int(rsettings["no_result_days"]))
+        hist = history.get(r.id, [])[:3]
+        hist_planned = [h["inputs"]["field"]["adherence_pct"] for h in hist
+                        if h.get("inputs", {}).get("field", {}).get("planned") and h["inputs"]["field"].get("adherence_pct") is not None]
+        metrics = {
+            "target": c["subs"]["target"]["raw"],
+            "collection": c["subs"]["collection"]["raw"],
+            "bnp_share": bnp.get(r.id),
+            "adherence": field_in.get("adherence_pct") if field_in.get("planned") else None,
+            "visits_pct": round(visits / (target_day * days) * 100, 1) if days and target_day else None,
+            "dv_close": dv_close.get(r.id),
+            "no_result": nr.get("pct"),
+            "hist_mean": round(sum(h["total"] for h in hist) / 3, 1) if len(hist) == 3 else None,
+            "hist_adherence": round(sum(hist_planned) / len(hist_planned), 1) if len(hist) == 3 and hist_planned else None,
+            "a_reach": reach("A"),
+            "c_reach": reach("C"),
+        }
+        cases = advise(metrics, settings[r.id])
+        out.append({"representative_id": r.id, "rep_name": r.name, "manager_name": managers.get(r.id), "month": month_key(year, month),
+                    "live": True, "cases": cases, "primary": cases[0] if cases else None, "metrics": metrics,
+                    "visits": visits, "daily_target": target_day, "working_days": days,
+                    "no_result_pharmacies": nr.get("pharmacies", [])[:5]})
+    order = {c: i for i, c in enumerate(CASES)}
+    out.sort(key=lambda a: (order.get(a["primary"], 9), a["rep_name"] or ""))
     return out
 
 

@@ -215,6 +215,14 @@ async def rep_detail(rep_id: int, months: int = Query(6, ge=1, le=24), db: Async
     return {"current": current, "history": history}
 
 
+@router.get("/advisor")
+async def advisor(month: Optional[str] = None, db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
+    """The manager advisor (skill vs will): each sales rep's cases with the numbers behind them."""
+    _, team = await _viewer(db, current_user)
+    y, m = _month(month)
+    return await svc.advisor(db, y, m, team, today_baghdad())
+
+
 @router.get("/warnings")
 async def warnings(db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
     """The one warning list (dashboard + page): red and yellow reps of the latest closed month,
