@@ -65,3 +65,54 @@ def test_validate():
 
 def test_closeable_day_three():
     assert not closeable(2026, 11, date(2026, 12, 2), D) and closeable(2026, 11, date(2026, 12, 3), D)
+
+
+# ---------------------------------------------------------------- phase 2: the manager advisor
+from services.scorecard_math import advise  # noqa: E402
+
+NONE = dict(target=None, collection=None, bnp_share=None, adherence=None, visits_pct=None, dv_close=None,
+            no_result=None, hist_mean=None, hist_adherence=None, a_reach=None, c_reach=None)
+
+
+def test_advise_credit_by_collection():
+    assert advise({**NONE, "target": 95, "collection": 60}, D) == ["credit"]
+
+
+def test_advise_credit_by_bnp_share():
+    assert advise({**NONE, "target": 90, "collection": 90, "bnp_share": 30}, D) == ["credit"]
+    assert advise({**NONE, "target": 89, "collection": 10}, D) == []
+
+
+def test_advise_skill_by_dv():
+    m = {**NONE, "adherence": 85, "visits_pct": 90, "target": 50, "dv_close": 50}
+    assert advise(m, D) == ["skill"]
+    assert advise({**m, "dv_close": 70}, D) == []
+
+
+def test_advise_skill_by_no_result_without_dv():
+    assert advise({**NONE, "adherence": 80, "visits_pct": 80, "target": 69, "no_result": 60}, D) == ["skill"]
+
+
+def test_advise_will_needs_plan_and_history():
+    m = {**NONE, "hist_mean": 80, "hist_adherence": 85, "adherence": 60}
+    assert advise(m, D) == ["will"]
+    assert advise({**m, "adherence": None}, D) == []
+    assert advise({**m, "hist_mean": None}, D) == []
+    assert advise({**m, "adherence": 70}, D) == []  # dropped 15, not 20
+
+
+def test_advise_territory():
+    assert advise({**NONE, "a_reach": 40, "c_reach": 70}, D) == ["territory"]
+    assert advise({**NONE, "a_reach": 40, "c_reach": 30}, D) == []
+    assert advise({**NONE, "a_reach": 60, "c_reach": 90}, D) == []
+
+
+def test_advise_order_and_none():
+    m = {**NONE, "target": 95, "collection": 50, "a_reach": 10, "c_reach": 50}
+    assert advise(m, D) == ["credit", "territory"]
+    assert advise(NONE, D) == []
+
+
+def test_adv_keys_company_only():
+    assert effective(D, {"adv_skill_dv": 10})["adv_skill_dv"] == 60
+    assert any("adv_skill_dv" in e for e in validate({**D, "adv_skill_dv": 150}))

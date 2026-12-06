@@ -29,7 +29,14 @@ DEFAULTS: dict = {
     "close_after_days": 3.0,
     # PIP (phase 3)
     "pip_low_months": 2.0, "pip_low_total": 65.0, "pip_target_months": 3.0, "pip_target_pct": 60.0, "pip_days": 60.0,
+    # manager advisor (phase 2): skill vs will
+    "adv_credit_target": 90.0, "adv_credit_collection": 75.0, "adv_credit_share": 30.0,
+    "adv_skill_adherence": 80.0, "adv_skill_visits": 80.0, "adv_skill_target": 70.0, "adv_skill_dv": 60.0, "adv_skill_noresult": 60.0,
+    "adv_will_history": 75.0, "adv_will_drop": 20.0,
+    "adv_territory_a": 60.0,
 }
+ADVISOR_KEYS = tuple(k for k in DEFAULTS if k.startswith("adv_"))
+CASES = ("credit", "skill", "will", "territory")
 TEXT_KEYS = frozenset({"reach_tiers"})
 
 PILLARS: dict[str, tuple[str, dict[str, Optional[str]]]] = {
@@ -74,7 +81,7 @@ def validate(s: dict) -> list[str]:
         keys = [sw for sw in subs.values() if sw]
         if keys and abs(sum(float(s[k]) for k in keys) - 100) > 0.01:
             errors.append(f"مجموع الأوزان الداخلية لمحور {PILLAR_LABELS[name]} لازم يكون 100")
-    for k in ("green_min", "yellow_min", "min_weight", "gate_threshold", "gate_cap", "shelf_target_pct"):
+    for k in ("green_min", "yellow_min", "min_weight", "gate_threshold", "gate_cap", "shelf_target_pct", *ADVISOR_KEYS):
         if not 0 <= float(s[k]) <= 100:
             errors.append(f"القيمة {k} لازم تكون بين 0 و 100")
     if float(s["yellow_min"]) >= float(s["green_min"]):
@@ -177,6 +184,36 @@ def score_card(raw: dict[str, Optional[float]], mult: float, s: dict) -> dict:
         "gate_applied": gate,
         "weight_present": weight_present,
     }
+
+
+def _ge(a: Optional[float], b: float) -> bool:
+    return a is not None and a >= b
+
+
+def _lt(a: Optional[float], b: float) -> bool:
+    return a is not None and a < b
+
+
+def advise(m: dict, s: dict) -> list[str]:
+    """The manager advisor's cases for one rep, most urgent first (spec, phase 2). Missing numbers
+    never fire a case."""
+    f = lambda k: float(s[k])  # noqa: E731
+    out = []
+    if _ge(m.get("target"), f("adv_credit_target")) and (
+            _lt(m.get("collection"), f("adv_credit_collection")) or _ge(m.get("bnp_share"), f("adv_credit_share"))):
+        out.append("credit")
+    if (_ge(m.get("adherence"), f("adv_skill_adherence")) and _ge(m.get("visits_pct"), f("adv_skill_visits"))
+            and _lt(m.get("target"), f("adv_skill_target"))
+            and (_lt(m.get("dv_close"), f("adv_skill_dv")) or _ge(m.get("no_result"), f("adv_skill_noresult")))):
+        out.append("skill")
+    hist_adh, adh = m.get("hist_adherence"), m.get("adherence")
+    if _ge(m.get("hist_mean"), f("adv_will_history")) and hist_adh is not None and adh is not None \
+            and adh <= hist_adh - f("adv_will_drop"):
+        out.append("will")
+    a, c = m.get("a_reach"), m.get("c_reach")
+    if _lt(a, f("adv_territory_a")) and c is not None and c > a:
+        out.append("territory")
+    return out
 
 
 def closeable(year: int, month: int, today: date, s: dict) -> bool:
