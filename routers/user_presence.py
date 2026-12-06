@@ -24,7 +24,7 @@ router = APIRouter(prefix="/api/v1/entities/user_presence", tags=["user_presence
 class User_presenceData(BaseModel):
     """Entity data schema (for create/update)"""
     display_name: str
-    is_online: bool = None
+    is_online: Optional[bool] = None
     last_active_at: datetime
 
 

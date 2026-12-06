@@ -25,7 +25,7 @@ class User_usageData(BaseModel):
     """Entity data schema (for create/update)"""
     login_time: Optional[datetime] = None
     logout_time: Optional[datetime] = None
-    duration_minutes: int = None
+    duration_minutes: Optional[int] = None
     date: Optional[date] = None
 
 

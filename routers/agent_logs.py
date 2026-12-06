@@ -23,12 +23,12 @@ router = APIRouter(prefix="/api/v1/entities/agent_logs", tags=["agent_logs"])
 # ---------- Pydantic Schemas ----------
 class Agent_logsData(BaseModel):
     """Entity data schema (for create/update)"""
-    agent_id: str = None
-    latitude: float = None
-    longitude: float = None
+    agent_id: Optional[str] = None
+    latitude: Optional[float] = None
+    longitude: Optional[float] = None
     timestamp: Optional[datetime] = None
-    app_open: bool = None
-    app_close: bool = None
+    app_open: Optional[bool] = None
+    app_close: Optional[bool] = None
 
 
 class Agent_logsUpdateData(BaseModel):

@@ -25,12 +25,12 @@ class PermissionsData(BaseModel):
     """Entity data schema (for create/update)"""
     role: str
     page: str
-    can_view: bool = None
-    can_add: bool = None
-    can_edit: bool = None
-    can_delete: bool = None
-    can_import: bool = None
-    can_export: bool = None
+    can_view: Optional[bool] = None
+    can_add: Optional[bool] = None
+    can_edit: Optional[bool] = None
+    can_delete: Optional[bool] = None
+    can_import: Optional[bool] = None
+    can_export: Optional[bool] = None
 
 
 class PermissionsUpdateData(BaseModel):

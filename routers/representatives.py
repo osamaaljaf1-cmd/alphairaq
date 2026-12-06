@@ -49,9 +49,9 @@ router = APIRouter(prefix="/api/v1/entities/representatives", tags=["representat
 class RepresentativesData(BaseModel):
     """Entity data schema (for create/update)"""
     name: str
-    phone: str = None
-    region: str = None
-    monthly_target: float = None
+    phone: Optional[str] = None
+    region: Optional[str] = None
+    monthly_target: Optional[float] = None
     role: str
 
 

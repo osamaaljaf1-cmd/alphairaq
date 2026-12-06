@@ -23,12 +23,12 @@ router = APIRouter(prefix="/api/v1/entities/products", tags=["products"])
 class ProductsData(BaseModel):
     """Entity data schema (for create/update)"""
     name: str
-    code: str = None
+    code: Optional[str] = None
     price: float
-    category: str = None
-    unit: str = None
-    stock_quantity: int = None
-    is_active: bool = None
+    category: Optional[str] = None
+    unit: Optional[str] = None
+    stock_quantity: Optional[int] = None
+    is_active: Optional[bool] = None
 
 
 class ProductsUpdateData(BaseModel):

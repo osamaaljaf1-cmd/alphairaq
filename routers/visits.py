@@ -23,15 +23,15 @@ router = APIRouter(prefix="/api/v1/entities/visits", tags=["visits"])
 # ---------- Pydantic Schemas ----------
 class VisitsData(BaseModel):
     """Entity data schema (for create/update)"""
-    rep_name: str = None
-    customer_name: str = None
+    rep_name: Optional[str] = None
+    customer_name: Optional[str] = None
     visit_time: Optional[datetime] = None
-    latitude: float = None
-    longitude: float = None
-    address: str = None
-    notes: str = None
-    tags: str = None
-    status: str = None
+    latitude: Optional[float] = None
+    longitude: Optional[float] = None
+    address: Optional[str] = None
+    notes: Optional[str] = None
+    tags: Optional[str] = None
+    status: Optional[str] = None
     created_at: Optional[datetime] = None
 
 

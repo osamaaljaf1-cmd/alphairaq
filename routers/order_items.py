@@ -50,10 +50,10 @@ class Order_itemsData(BaseModel):
     product_id: int
     quantity: int
     unit_price: float
-    bonus_amount: float = None
-    agreement_id: int = None
-    gift_qty: int = None
-    has_deal: bool = None
+    bonus_amount: Optional[float] = None
+    agreement_id: Optional[int] = None
+    gift_qty: Optional[int] = None
+    has_deal: Optional[bool] = None
 
 
 class Order_itemsUpdateData(BaseModel):

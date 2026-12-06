@@ -26,15 +26,15 @@ router = APIRouter(prefix="/api/v1/entities/doctors", tags=["doctors"])
 class DoctorsData(BaseModel):
     """Entity data schema (for create/update)"""
     name: str
-    customer_number: str = None
-    specialty: str = None
-    phone: str = None
-    hospital: str = None
-    area: str = None
+    customer_number: Optional[str] = None
+    specialty: Optional[str] = None
+    phone: Optional[str] = None
+    hospital: Optional[str] = None
+    area: Optional[str] = None
     area_id: Optional[int] = None
-    representative_id: int = None
-    status: str = None
-    notes: str = None
+    representative_id: Optional[int] = None
+    status: Optional[str] = None
+    notes: Optional[str] = None
 
 
 class DoctorsUpdateData(BaseModel):

@@ -23,7 +23,7 @@ router = APIRouter(prefix="/api/v1/entities/areas", tags=["areas"])
 class AreasData(BaseModel):
     """Entity data schema (for create/update)"""
     name: str
-    parent_area_id: int = None
+    parent_area_id: Optional[int] = None
 
 
 class AreasUpdateData(BaseModel):

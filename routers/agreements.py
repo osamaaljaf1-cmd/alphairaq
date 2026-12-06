@@ -57,17 +57,17 @@ class AgreementsData(BaseModel):
     product_id: int
     agreed_price: float
     bonus_value: float
-    bonus_type: str = None
-    agreed_quantity: float = None
-    agreed_amount: float = None
-    agreed_bonus: float = None
-    bonus_qty_threshold: int = None
-    bonus_qty: int = None
-    start_date: str = None
-    end_date: str = None
-    status: str = None
-    notes: str = None
-    order_id: int = None
+    bonus_type: Optional[str] = None
+    agreed_quantity: Optional[float] = None
+    agreed_amount: Optional[float] = None
+    agreed_bonus: Optional[float] = None
+    bonus_qty_threshold: Optional[int] = None
+    bonus_qty: Optional[int] = None
+    start_date: Optional[str] = None
+    end_date: Optional[str] = None
+    status: Optional[str] = None
+    notes: Optional[str] = None
+    order_id: Optional[int] = None
 
 
 class AgreementsUpdateData(BaseModel):

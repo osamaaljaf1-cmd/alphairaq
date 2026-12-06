@@ -87,16 +87,16 @@ async def _authorize_order_update(db: AsyncSession, current_user: UserResponse, 
 # ---------- Pydantic Schemas ----------
 class OrdersData(BaseModel):
     """Entity data schema (for create/update)"""
-    representative_id: int = None
+    representative_id: Optional[int] = None
     pharmacy_id: int
-    doctor_id: int = None
+    doctor_id: Optional[int] = None
     status: str
-    total_amount: float = None
-    bonus_total: float = None
-    notes: str = None
+    total_amount: Optional[float] = None
+    bonus_total: Optional[float] = None
+    notes: Optional[str] = None
     created_at: Optional[datetime] = None
     approved_at: Optional[datetime] = None
-    approved_by: str = None
+    approved_by: Optional[str] = None
     manager_approved_at: Optional[datetime] = None
     manager_approved_by: Optional[str] = None
     accounting_approved_at: Optional[datetime] = None

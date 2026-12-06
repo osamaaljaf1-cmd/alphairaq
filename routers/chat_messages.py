@@ -25,9 +25,9 @@ class Chat_messagesData(BaseModel):
     """Entity data schema (for create/update)"""
     sender_name: str
     receiver_id: str
-    receiver_name: str = None
+    receiver_name: Optional[str] = None
     message_text: str
-    is_read: bool = None
+    is_read: Optional[bool] = None
     created_at: datetime
 
 
