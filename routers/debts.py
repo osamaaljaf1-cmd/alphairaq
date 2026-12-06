@@ -945,6 +945,38 @@ async def cancel_payment(
     return payment
 
 
+@router.get("/customer-returns")
+async def customer_returns(
+    customer_name: str,
+    limit: int = Query(50, ge=1, le=300),
+    db: AsyncSession = Depends(get_db),
+    current_user: UserResponse = Depends(get_current_user),
+):
+    """The customer's returns beside his payments: each with its value, the invoices it was deducted
+    from and what is left on his account. Same customer scope as the payments list."""
+    from sqlalchemy import select
+    from models.pharmacies import Pharmacies
+    from models.representatives import Representatives
+    from models.returns import Returns
+    from services.return_ledger import return_ledger
+
+    scoped_names = await _visible_customer_names(db, current_user)
+    key = normalize_name(customer_name)
+    if scoped_names is not None and key not in scoped_names:
+        return []
+    pids = [i for (i,) in (await db.execute(select(Pharmacies.id).where(name_sql(Pharmacies.name) == key))).all()]
+    if not pids:
+        return []
+    rets = (await db.execute(select(Returns).where(Returns.pharmacy_id.in_(pids))
+                             .order_by(Returns.id.desc()).limit(limit))).scalars().all()
+    ledger = await return_ledger(db, [r.id for r in rets])
+    rep_names = dict((await db.execute(select(Representatives.id, Representatives.name).where(
+        Representatives.id.in_({r.representative_id for r in rets if r.representative_id} or {-1})))).all())
+    return [{"id": r.id, "created_at": r.created_at, "status": r.status, "reason": r.reason,
+             "invoice_number": r.invoice_number, "rep_name": rep_names.get(r.representative_id), **ledger.get(r.id, {})}
+            for r in rets]
+
+
 @router.get("/payments", response_model=PaymentListResponse)
 async def list_payments(
     skip: int = Query(0, ge=0),

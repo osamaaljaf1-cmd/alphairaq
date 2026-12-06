@@ -1,0 +1,65 @@
+"""Where a return's value went: deducted from which of the customer's invoices (debt_return_applications),
+and what is left on the customer's account. Shared by the payments history, the customer's history and the
+returns page.
+
+A return's value is the sum of its items (quantity x unit price, the product's price when the item has none).
+Returns saved before 2026-12-06 lost their items (a schema bug): their value is what was deducted, if anything,
+else unknown (None) — never guessed."""
+from __future__ import annotations
+
+from typing import Dict, Iterable, List, Optional
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from models.debt_return_applications import Debt_return_applications
+from models.debts import Debts
+from models.products import Products
+from models.return_items import Return_items
+from models.returns import Returns
+
+_EPS = 0.005
+
+
+async def return_ledger(db: AsyncSession, return_ids: Iterable[int]) -> Dict[int, dict]:
+    """Per return id: {value, items, applications: [{debt_id, invoice_number, amount}], applied_total, on_account}."""
+    ids = [int(i) for i in set(return_ids)]
+    if not ids:
+        return {}
+    returns = {r.id: r for r in (await db.execute(select(Returns).where(Returns.id.in_(ids)))).scalars().all()}
+    items = (await db.execute(select(Return_items).where(Return_items.return_id.in_(ids)))).scalars().all()
+    pids = {i.product_id for i in items if i.product_id}
+    prices = dict((await db.execute(select(Products.id, Products.price).where(Products.id.in_(pids or {-1})))).all())
+    value: Dict[int, float] = {}
+    count: Dict[int, int] = {}
+    for i in items:
+        price = i.unit_price if i.unit_price is not None else (prices.get(i.product_id) or 0.0)
+        value[i.return_id] = value.get(i.return_id, 0.0) + float(i.quantity or 0) * float(price or 0)
+        count[i.return_id] = count.get(i.return_id, 0) + 1
+    apps: Dict[int, List[dict]] = {}
+    rows = (await db.execute(
+        select(Debt_return_applications.return_id, Debt_return_applications.debt_id, Debt_return_applications.amount_applied,
+               Debts.invoice_number)
+        .outerjoin(Debts, Debts.id == Debt_return_applications.debt_id)
+        .where(Debt_return_applications.return_id.in_(ids))
+        .order_by(Debt_return_applications.id)
+    )).all()
+    for rid, did, amount, inv in rows:
+        apps.setdefault(rid, []).append({"debt_id": did, "invoice_number": inv, "amount": round(float(amount or 0), 2)})
+    out: Dict[int, dict] = {}
+    for rid in ids:
+        if rid not in returns:
+            continue
+        applied = round(sum(a["amount"] for a in apps.get(rid, [])), 2)
+        if count.get(rid):
+            val: Optional[float] = round(value.get(rid, 0.0), 2)
+        else:
+            val = applied if applied > _EPS else None  # items lost: what was deducted is all that is known
+        out[rid] = {
+            "value": val,
+            "items": count.get(rid, 0),
+            "applications": apps.get(rid, []),
+            "applied_total": applied,
+            "on_account": None if val is None else round(max(val - applied, 0.0), 2),
+        }
+    return out

@@ -54,6 +54,9 @@ class ActivityEvent(BaseModel):
     latitude: Optional[float] = None
     longitude: Optional[float] = None
     appointments: List["AppointmentOut"] = []
+    # a return: the invoices its value was deducted from, and what is left on the customer's account
+    applications: List[dict] = []
+    on_account: Optional[float] = None
 
     class Config:
         from_attributes = True
@@ -171,16 +174,24 @@ async def _build_timeline(
             rep_name=rep_map.get(o.representative_id),
             notes=o.notes,
         ))
+    from services.return_ledger import return_ledger
+
+    ledger = await return_ledger(db, [r.id for r in returns])
     for r in returns:
+        led = ledger.get(r.id, {})
         events.append(ActivityEvent(
             type="return",
             id=r.id,
             date=r.created_at,
             status=r.status,
+            amount=led.get("value"),
             rep_name=rep_map.get(r.representative_id),
             product_name=product_map.get(r.product_id),
             quantity=r.quantity,
             reason=r.reason,
+            reference=r.invoice_number,
+            applications=led.get("applications", []),
+            on_account=led.get("on_account"),
         ))
     for p in payments:
         events.append(ActivityEvent(

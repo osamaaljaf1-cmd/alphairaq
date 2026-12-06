@@ -205,6 +205,24 @@ async def query_returnss_all(
         raise HTTPException(status_code=500, detail="Internal server error")
 
 
+@router.get("/ledger")
+async def returns_ledger(
+    ids: str = Query(..., description="Comma-separated return ids"),
+    current_user: UserResponse = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Where each return's value went: the invoices it was deducted from, and what is left on the
+    customer's account (services/return_ledger.py). Declared before /{id} so the path is not an id."""
+    from services.return_ledger import return_ledger
+
+    await require_view_any(db, current_user, ("returns",))
+    try:
+        wanted = [int(i) for i in ids.split(",") if i.strip()][:500]
+    except ValueError:
+        raise HTTPException(status_code=422, detail="ids must be numbers")
+    return {str(k): v for k, v in (await return_ledger(db, wanted)).items()}
+
+
 @router.get("/{id}", response_model=ReturnsResponse)
 async def get_returns(
     id: int,
