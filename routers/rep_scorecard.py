@@ -175,7 +175,7 @@ STATUS_ORDER = {"red": 0, "yellow": 1, "green": 2, "insufficient": 3, "excluded"
 
 
 def _sorted(cards: List[dict]) -> List[dict]:
-    return sorted(cards, key=lambda c: (STATUS_ORDER.get(c["status"], 5) >= 3, c["total"] if c["total"] is not None else 999, c["rep_name"] or ""))
+    return sorted(cards, key=lambda c: (STATUS_ORDER.get(c["status"], 5) >= 3, c["total"] if c["total"] is not None else 999, c.get("rep_name") or ""))
 
 
 @router.get("/month")
@@ -236,7 +236,7 @@ async def warnings(db: AsyncSession = Depends(get_db), current_user: UserRespons
         latest = rows[0].month
         for r in rows:
             if r.month == latest and r.status in ("red", "yellow"):
-                name = json.loads(r.card_json).get("rep_name")
+                name = svc.parse_card_json(r.card_json).get("rep_name")
                 out.append({"representative_id": r.representative_id, "rep_name": name, "manager_name": managers.get(r.representative_id),
                             "status": r.status, "total": r.total, "month": r.month, "live": False})
     today = today_baghdad()

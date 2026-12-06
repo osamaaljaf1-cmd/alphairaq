@@ -414,7 +414,7 @@ async def advisor(db: AsyncSession, year: int, month: int, rep_ids: Optional[Ite
     history: Dict[int, List[dict]] = {}
     for row in await closed_rows(db, None, [r.id for r in reps]):
         if row.month < month_key(year, month) and row.status not in ("insufficient", "excluded"):
-            history.setdefault(row.representative_id, []).append(json.loads(row.card_json))
+            history.setdefault(row.representative_id, []).append(row_card(row))
     out = []
     for r in reps:
         c = cards[r.id]
@@ -456,8 +456,28 @@ def prev_month(year: int, month: int) -> tuple[int, int]:
     return (year - 1, 12) if month == 1 else (year, month - 1)
 
 
+def parse_card_json(raw) -> dict:
+    """Tolerant read of a stored card: invalid JSON or a non-object becomes {}."""
+    try:
+        data = json.loads(raw) if raw else {}
+    except (TypeError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
 def row_card(row: RepScorecards) -> dict:
-    return {**json.loads(row.card_json), "live": False, "closed_at": row.closed_at.isoformat() if row.closed_at else None}
+    """The row's own columns are authoritative for status/total/month/representative_id."""
+    card = parse_card_json(row.card_json)
+    card.setdefault("pillars", {})
+    card.setdefault("subs", {})
+    card.setdefault("inputs", {})
+    card.setdefault("rep_name", None)
+    for k in ("pillars", "subs", "inputs"):
+        if not isinstance(card[k], dict):
+            card[k] = {}
+    card.update(status=row.status, total=row.total, month=row.month, representative_id=row.representative_id,
+                live=False, closed_at=row.closed_at.isoformat() if row.closed_at else None)
+    return card
 
 
 async def closed_rows(db: AsyncSession, month: Optional[str] = None, rep_ids: Optional[Iterable[int]] = None) -> List[RepScorecards]:
