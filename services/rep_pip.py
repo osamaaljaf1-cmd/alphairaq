@@ -42,6 +42,26 @@ def default_goals(s: dict) -> dict:
     return {"min_total": s["pip_low_total"], "min_target": s["pip_target_pct"], "notes": []}
 
 
+def read_dict(text_: Optional[str]) -> dict:
+    """A stored JSON object, or {} when it is missing, malformed or not an object."""
+    try:
+        v = json.loads(text_ or "{}")
+    except (TypeError, ValueError):
+        return {}
+    return v if isinstance(v, dict) else {}
+
+
+def full_goals(text_: Optional[str], company: dict) -> dict:
+    """Stored goals over the defaults: min_total, min_target and notes (a list of at most 3 strings) are always there."""
+    out = {**default_goals(company), **{k: v for k, v in read_dict(text_).items() if v is not None}}
+    for k in ("min_total", "min_target"):
+        if isinstance(out[k], bool) or not isinstance(out[k], (int, float)):
+            out[k] = default_goals(company)[k]
+    notes = out.get("notes")
+    out["notes"] = [n for n in notes if isinstance(n, str)][:3] if isinstance(notes, list) else []
+    return out
+
+
 def _target_raw(card_json: str) -> Optional[float]:
     try:
         return ((json.loads(card_json).get("subs") or {}).get("target") or {}).get("raw")
@@ -101,11 +121,11 @@ async def check_triggers(db: AsyncSession, year: int, month: int) -> int:
         if trig is None:
             continue
         mine = [p for p in pips if p.representative_id == rep_id]
-        if any(key in (json.loads(p.trigger_json).get("months") or []) for p in mine if p.status not in OPEN):
+        if any(key in (read_dict(p.trigger_json).get("months") or []) for p in mine if p.status not in OPEN):
             continue  # this month already led to a plan that ended
         open_pip = next((p for p in mine if p.status in OPEN), None)
         if open_pip is not None:
-            t = json.loads(open_pip.trigger_json)
+            t = read_dict(open_pip.trigger_json)
             months = list(t.get("months") or [])
             add = [m for m in trig["months"] if m not in months]
             if add:
@@ -139,10 +159,10 @@ async def pip_out(db: AsyncSession, pip: RepPips) -> dict:
     cps = (await db.execute(select(RepPipCheckpoints).where(RepPipCheckpoints.pip_id == pip.id)
                             .order_by(RepPipCheckpoints.week))).scalars().all()
     rep = (await db.execute(select(Representatives).where(Representatives.id == pip.representative_id))).scalars().first()
-    goals = json.loads(pip.goals_json)
+    goals = full_goals(pip.goals_json, await sc.company_settings(db))
     out = {
         "id": pip.id, "representative_id": pip.representative_id, "rep_name": rep.name if rep else None,
-        "status": pip.status, "trigger": json.loads(pip.trigger_json), "goals": goals,
+        "status": pip.status, "trigger": read_dict(pip.trigger_json), "goals": goals,
         "started_on": pip.started_on, "ends_on": pip.ends_on,
         "manager_signed_at": _iso(pip.manager_signed_at), "manager_signed_by": pip.manager_signed_by,
         "rep_signed_at": _iso(pip.rep_signed_at), "result_note": pip.result_note,

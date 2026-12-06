@@ -341,7 +341,7 @@ async def put_pip(pip_id: int, data: PipGoalsIn, db: AsyncSession = Depends(get_
     pip = await _pip_or_404(db, pip_id, team)
     if pip.status != "draft":
         raise HTTPException(status_code=409, detail="الخطة مو مسودة")
-    goals = json.loads(pip.goals_json)
+    goals = rep_pip.full_goals(pip.goals_json, await svc.company_settings(db))
     for k in ("min_total", "min_target"):
         v = getattr(data, k)
         if v is not None:
