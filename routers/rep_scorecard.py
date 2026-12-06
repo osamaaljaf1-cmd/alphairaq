@@ -319,6 +319,15 @@ async def get_pip(pip_id: int, db: AsyncSession = Depends(get_db), current_user:
     return await rep_pip.pip_out(db, await _pip_or_404(db, pip_id, team))
 
 
+@router.get("/pips/{pip_id}/report")
+async def pip_report(pip_id: int, db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
+    _, team = await _viewer(db, current_user)
+    pip = await _pip_or_404(db, pip_id, team)
+    if pip.status != "failed":
+        raise HTTPException(status_code=409, detail="التقرير لخطة لم تنجح فقط")
+    return await rep_pip.termination_report(db, pip)
+
+
 class PipGoalsIn(BaseModel):
     min_total: Optional[float] = None
     min_target: Optional[float] = None

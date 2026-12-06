@@ -175,3 +175,102 @@ def week_dates(started_on: date, days: int) -> List[tuple]:
         out.append((w, started_on + timedelta(days=7 * w)))
         w += 1
     return out
+
+
+# ---------------------------------------------------------------- termination report (evidence only)
+
+NO_DATA = "لا توجد بيانات بالنظام"
+DISCLAIMER = "هذا التقرير يعرض بيانات النظام فقط؛ قرار الإيقاف للإدارة"
+
+
+def _g(d, *keys):
+    """Read a nested key defensively: any missing step gives None."""
+    for k in keys:
+        if not isinstance(d, dict):
+            return None
+        d = d.get(k)
+    return d
+
+
+def _loads(s) -> dict:
+    try:
+        v = json.loads(s) if s else {}
+    except (TypeError, ValueError):
+        return {}
+    return v if isinstance(v, dict) else {}
+
+
+async def termination_report(db: AsyncSession, pip: RepPips) -> dict:
+    """What the system recorded about the rep, from the frozen monthly cards; nothing is recomputed."""
+    from datetime import datetime, timezone
+    from models.areas import Areas
+    from models.coaching import Coaching_sessions, Coaching_trainings
+    from models.rep_scorecard import RepScorecardSettingLog
+    from models.smart_alerts import SmartAlerts
+    from routers.coaching_insights import _managers_of, _warnings_for
+    from services import report_engine
+    from services.area_scope import _areas_for_reps
+    from services.coaching_insights import DONE_STATUSES
+
+    rid = pip.representative_id
+    rep = (await db.execute(select(Representatives).where(Representatives.id == rid))).scalars().first()
+    area_ids = set(await _areas_for_reps(db, [rid]) or [])
+    areas = []
+    if area_ids:
+        areas = sorted(n for (n,) in (await db.execute(select(Areas.name).where(Areas.id.in_(list(area_ids))))).all() if n)
+    managers = await _managers_of(db)
+
+    rows = list(reversed(await sc.closed_rows(db, rep_ids=[rid])))  # oldest first
+    target, field_m, gps, appts = [], [], [], []
+    for r in rows:
+        c = _loads(r.card_json)
+        target.append({"month": r.month, "target": _g(c, "subs", "target", "raw"), "total": r.total, "status": r.status})
+        field_m.append({"month": r.month, "reach": _g(c, "subs", "reach", "raw"),
+                        "adherence": _g(c, "subs", "adherence", "raw"), "status": r.status})
+        integ = _g(c, "inputs", "integrity") or {}
+        gps.append({"month": r.month, "gps": _g(c, "subs", "gps", "raw"),
+                    "gps_total": integ.get("gps_total"), "gps_matched": integ.get("gps_matched"),
+                    "misses": integ.get("misses") or []})
+        ap = _g(c, "inputs", "commercial", "appointments") or {}
+        appts.append({"month": r.month, "due": ap.get("due"), "kept": ap.get("kept")})
+
+    sessions = (await db.execute(
+        select(Coaching_sessions).where(Coaching_sessions.representative_id == rid,
+                                        Coaching_sessions.status.in_(DONE_STATUSES))
+        .order_by(Coaching_sessions.session_date).limit(200))).scalars().all()
+    trainings = (await db.execute(
+        select(Coaching_trainings).where(Coaching_trainings.representative_id == rid)
+        .order_by(Coaching_trainings.id).limit(200))).scalars().all()
+    effect = ((await _warnings_for(db, [rid], today_baghdad())) or {}).get(rid)
+
+    await report_engine.ensure_tables(db)
+    alerts = (await db.execute(
+        select(SmartAlerts).where(SmartAlerts.rep_id == rid, SmartAlerts.kind.in_(("buying_not_paying", "postponing")))
+        .order_by(SmartAlerts.first_seen.desc()).limit(200))).scalars().all()
+    logs = (await db.execute(
+        select(RepScorecardSettingLog).where(RepScorecardSettingLog.representative_id == rid)
+        .order_by(RepScorecardSettingLog.id.desc()).limit(200))).scalars().all()
+
+    return {
+        "rep": {"id": rid, "name": rep.name if rep else None, "manager_name": managers.get(rid), "areas": areas},
+        "pip": await pip_out(db, pip),
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "sections": {
+            "target": target,
+            "field": {"months": field_m, "flagged": [{"month": m["month"], "status": m["status"]}
+                                                     for m in field_m if m["status"] in ("yellow", "red")]},
+            "coaching": {
+                "sessions": [{"date": s.session_date, "overall_pct": s.overall_pct,
+                              "development_area": s.development_area,
+                              "prev_plan_compliance": s.prev_plan_compliance} for s in sessions],
+                "trainings": [{"topic": t.topic, "status": t.status, "created_at": _iso(t.created_at)} for t in trainings],
+                "effect": effect,
+            },
+            "integrity": {"gps": gps, "samples": NO_DATA, "bonus_promises": NO_DATA},
+            "credit": {"appointments": appts,
+                       "alerts": [{"kind": a.kind, "reading": a.reading, "first_seen": _iso(a.first_seen), "status": a.status}
+                                  for a in alerts]},
+        },
+        "settings_log": [{"key": l.key, "old": l.old, "new": l.new, "user_name": l.user_name, "at": _iso(l.at)} for l in logs],
+        "disclaimer": DISCLAIMER,
+    }
