@@ -6,7 +6,8 @@ import json
 from datetime import date, timedelta
 from typing import List, Optional
 
-from sqlalchemy import select
+from sqlalchemy import select, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from models.app_users import App_users
@@ -30,6 +31,9 @@ async def ensure_tables(db: AsyncSession) -> None:
     conn = await db.connection()
     for t in (RepPips, RepPipCheckpoints):
         await conn.run_sync(lambda c, t=t: t.__table__.create(c, checkfirst=True))
+    # one open PIP per rep, enforced by the database (two workers closing at once cannot both draft)
+    await db.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS uq_rep_pips_one_open ON rep_pips (representative_id) "
+                          "WHERE status IN ('draft', 'active')"))
     await db.commit()
     _ready = True
 
@@ -87,6 +91,8 @@ async def check_triggers(db: AsyncSession, year: int, month: int) -> int:
     pips = list((await db.execute(select(RepPips))).scalars().all())
     names = {r.id: r.name for r in (await db.execute(select(Representatives))).scalars().all()}
     admins = await admin_user_ids(db)
+    from routers.order_deliveries import ensure_tables as ensure_event_tables
+    await ensure_event_tables(db)  # it commits on first use: never inside the savepoint below
     for rep_id, rrows in by_rep.items():
         if not rrows or rrows[0].month != key:
             continue  # the run starts at the month just closed
@@ -108,11 +114,18 @@ async def check_triggers(db: AsyncSession, year: int, month: int) -> int:
             continue
         pip = RepPips(representative_id=rep_id, status="draft", trigger_json=json.dumps(trig, ensure_ascii=False),
                       goals_json=json.dumps(default_goals(company), ensure_ascii=False), created_at=sc.now_utc())
-        db.add(pip)
-        await db.flush()
-        recipients = await manager_user_ids(db, rep_id) + admins
-        await notify(db, recipients, "pip_draft", pip.id,
-                     f"مسودة خطة تحسين أداء للمندوب {names.get(rep_id, '')} جاهزة للمراجعة")
+        sp = await db.begin_nested()  # a losing insert rolls back together with its bells
+        try:
+            db.add(pip)
+            await db.flush()
+            recipients = await manager_user_ids(db, rep_id) + admins
+            await notify(db, recipients, "pip_draft", pip.id,
+                         f"مسودة خطة تحسين أداء للمندوب {names.get(rep_id, '')} جاهزة للمراجعة")
+            await db.flush()
+            await sp.commit()
+        except IntegrityError:  # another worker drafted it at the same moment
+            await sp.rollback()
+            continue
         created += 1
     await db.commit()
     return created
