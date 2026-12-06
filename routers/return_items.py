@@ -26,8 +26,8 @@ class Return_itemsData(BaseModel):
     return_id: int
     product_id: int
     quantity: int
-    unit_price: float = None
-    agreement_id: int = None
+    unit_price: Optional[float] = None  # the screen sends null when no price is typed
+    agreement_id: Optional[int] = None  # null for every item without a doctor agreement
 
 
 class Return_itemsUpdateData(BaseModel):
