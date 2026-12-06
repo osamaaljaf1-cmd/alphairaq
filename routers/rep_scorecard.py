@@ -425,3 +425,67 @@ async def close_pip(pip_id: int, data: PipCloseIn, db: AsyncSession = Depends(ge
     pip.status, pip.result_note, pip.closed_at = data.result, data.note.strip() or None, svc.now_utc()
     await db.commit()
     return await rep_pip.pip_out(db, pip)
+
+
+# ---------------------------------------------------------------- PIP: the rep's own side
+
+async def _my_rep(db: AsyncSession, user: UserResponse) -> Optional[Representatives]:
+    return (await db.execute(select(Representatives).where(
+        Representatives.user_id == str(user.id)))).scalars().first()
+
+
+def _rep_view(d: dict) -> dict:
+    d.pop("suggestion", None)
+    d.pop("suggestion_numbers", None)
+    return d
+
+
+async def _my_pip_or_404(db: AsyncSession, user: UserResponse, pip_id: int) -> RepPips:
+    await rep_pip.ensure_tables(db)
+    rep = await _my_rep(db, user)
+    pip = (await db.execute(select(RepPips).where(RepPips.id == pip_id))).scalars().first()
+    if rep is None or pip is None or pip.representative_id != rep.id or pip.status == "draft":
+        raise HTTPException(status_code=404, detail="الخطة غير موجودة")
+    return pip
+
+
+@router.get("/my-pips")
+async def my_pips(db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
+    await rep_pip.ensure_tables(db)
+    rep = await _my_rep(db, current_user)
+    if rep is None:
+        return []
+    # a draft (or a plan cancelled before it ever started) was never shown to the rep
+    rows = (await db.execute(select(RepPips).where(
+        RepPips.representative_id == rep.id, RepPips.status != "draft", RepPips.started_on.isnot(None))
+        .order_by(RepPips.id.desc()))).scalars().all()
+    return [_rep_view(await rep_pip.pip_out(db, p)) for p in rows]
+
+
+@router.post("/my-pips/{pip_id}/sign")
+async def sign_my_pip(pip_id: int, db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
+    pip = await _my_pip_or_404(db, current_user, pip_id)
+    if pip.status != "active":
+        raise HTTPException(status_code=409, detail="الخطة مو فعّالة")
+    if pip.rep_signed_at is None:
+        pip.rep_signed_at = svc.now_utc()
+        await db.commit()
+        await db.refresh(pip)
+    return _rep_view(await rep_pip.pip_out(db, pip))
+
+
+@router.post("/my-pips/{pip_id}/checkpoints/{week}/ack")
+async def ack_my_checkpoint(pip_id: int, week: int, db: AsyncSession = Depends(get_db),
+                            current_user: UserResponse = Depends(get_current_user)):
+    pip = await _my_pip_or_404(db, current_user, pip_id)
+    cp = (await db.execute(select(RepPipCheckpoints).where(
+        RepPipCheckpoints.pip_id == pip.id, RepPipCheckpoints.week == week))).scalars().first()
+    if cp is None:
+        raise HTTPException(status_code=404, detail="هذا الأسبوع مو موجود بالخطة")
+    if not cp.note:
+        raise HTTPException(status_code=409, detail="ما بيها ملاحظة بعد")
+    if cp.rep_ack_at is None:
+        cp.rep_ack_at = svc.now_utc()
+        await db.commit()
+        await db.refresh(cp)
+    return _rep_view(await rep_pip.pip_out(db, pip))
