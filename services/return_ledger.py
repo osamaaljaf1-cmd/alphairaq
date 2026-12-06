@@ -46,11 +46,15 @@ async def return_ledger(db: AsyncSession, return_ids: Iterable[int]) -> Dict[int
     )).all()
     for rid, did, amount, inv in rows:
         apps.setdefault(rid, []).append({"debt_id": did, "invoice_number": inv, "amount": round(float(amount or 0), 2)})
+    from services.return_credits import used as payment_uses
+
+    uses = await payment_uses(db, "return", ids)
     out: Dict[int, dict] = {}
     for rid in ids:
         if rid not in returns:
             continue
         applied = round(sum(a["amount"] for a in apps.get(rid, [])), 2)
+        spent = round(sum(u["amount"] for u in uses.get(rid, [])), 2)
         if count.get(rid):
             val: Optional[float] = round(value.get(rid, 0.0), 2)
         else:
@@ -60,6 +64,7 @@ async def return_ledger(db: AsyncSession, return_ids: Iterable[int]) -> Dict[int
             "items": count.get(rid, 0),
             "applications": apps.get(rid, []),
             "applied_total": applied,
-            "on_account": None if val is None else round(max(val - applied, 0.0), 2),
+            "used": uses.get(rid, []),  # taken in payments («مرتجعات»), not cancelled
+            "on_account": None if val is None else round(max(val - applied - spent, 0.0), 2),
         }
     return out

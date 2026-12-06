@@ -72,12 +72,19 @@ class PaymentDebtItem(BaseModel):
     amount_applied: float
 
 
+class ReturnPick(BaseModel):
+    source: str  # return (an app return on the customer's account) | phenix (an open Phenix credit note)
+    id: int
+    amount: float
+
+
 class PaymentRequest(BaseModel):
     customer_name: str
     debts: List[PaymentDebtItem] = []
     manual_amount: Optional[float] = None  # used when debts is empty: a payment not tied to a specific invoice
     discount: float = 0
-    returns_amount: float = 0
+    returns_amount: float = 0  # must equal the sum of return_picks: never a free number
+    return_picks: List[ReturnPick] = []
     notes: Optional[str] = None  # internal, company only
     receipt_notes: Optional[str] = None  # printed on the customer's receipt
 
@@ -786,6 +793,20 @@ async def process_payment(
     if (data.discount or 0) < 0 or (data.returns_amount or 0) < 0:
         raise HTTPException(status_code=400, detail="الخصم والمرتجعات لا يمكن أن تكون بالسالب")
 
+    # «مرتجعات» come only from the customer's available returns (services/return_credits.py): a return
+    # already deducted from an invoice is not among them, so it is never counted twice
+    from services import return_credits
+
+    picks = [{"source": p.source, "id": p.id, "amount": round(p.amount, 2)} for p in data.return_picks]
+    if abs((data.returns_amount or 0) - sum(p["amount"] for p in picks)) > 0.01:
+        raise HTTPException(status_code=422, detail="اختر المرتجعات من رصيد الزبون (حدّث الصفحة إذا ما تشوف القائمة)")
+    if picks:
+        if any(p["source"] not in ("return", "phenix") for p in picks):
+            raise HTTPException(status_code=422, detail="نوع مرتجع غير معروف")
+        reason = return_credits.check_picks(picks, await return_credits.available_credits(db, data.customer_name))
+        if reason:
+            raise HTTPException(status_code=400, detail=reason)
+
     # The note for the customer's receipt lives in its own table (created on first
     # use). Make sure it exists before anything is written: creating it commits.
     receipt_note = (data.receipt_notes or "").strip() or None
@@ -853,6 +874,8 @@ async def process_payment(
     )
     db.add(payment)
     await db.flush()  # Get payment.id
+    for p in picks:
+        db.add(return_credits.PaymentReturnUses(payment_id=payment.id, source=p["source"], source_id=p["id"], amount=p["amount"]))
     if receipt_note:
         db.add(PaymentReceiptNotes(payment_id=payment.id, note=receipt_note))
     payment.receipt_notes = receipt_note  # not a column: only carried to the response
@@ -975,6 +998,22 @@ async def customer_returns(
     return [{"id": r.id, "created_at": r.created_at, "status": r.status, "reason": r.reason,
              "invoice_number": r.invoice_number, "rep_name": rep_names.get(r.representative_id), **ledger.get(r.id, {})}
             for r in rets]
+
+
+@router.get("/customer-credits")
+async def customer_credits(
+    customer_name: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: UserResponse = Depends(get_current_user),
+):
+    """The returns a payment of this customer may deduct («مرتجعات»): app returns on his account and open
+    Phenix credit notes, less earlier uses. Same customer scope as the payments list."""
+    from services.return_credits import available_credits
+
+    scoped_names = await _visible_customer_names(db, current_user)
+    if scoped_names is not None and normalize_name(customer_name) not in scoped_names:
+        return []
+    return await available_credits(db, customer_name)
 
 
 @router.get("/payments", response_model=PaymentListResponse)
