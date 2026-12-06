@@ -116,3 +116,61 @@ def test_advise_order_and_none():
 def test_adv_keys_company_only():
     assert effective(D, {"adv_skill_dv": 10})["adv_skill_dv"] == 60
     assert any("adv_skill_dv" in e for e in validate({**D, "adv_skill_dv": 150}))
+
+
+# ---------------------------------------------------------------- phase 3: PIP trigger and result rules
+from services.scorecard_math import months_consecutive, pip_result, pip_trigger  # noqa: E402
+
+
+def _h(month, status, total, target):
+    return {"month": month, "status": status, "total": total, "target": target}
+
+
+def test_pip_low_total_two_months():
+    hist = [_h("2026-06", "red", 50, 70), _h("2026-05", "red", 60, 70)]
+    r = pip_trigger(hist, D)
+    assert r["rule"] == "low_total" and r["months"] == ["2026-06", "2026-05"]
+    assert r["values"] == [50, 60]
+
+
+def test_pip_needs_consecutive():
+    assert pip_trigger([_h("2026-06", "red", 50, 70), _h("2026-04", "red", 50, 70)], D) is None
+
+
+def test_pip_insufficient_breaks():
+    assert pip_trigger([_h("2026-06", "red", 50, 70), _h("2026-05", "insufficient", 20, 20)], D) is None
+
+
+def test_pip_excluded_breaks():
+    assert pip_trigger([_h("2026-06", "red", 50, 70), _h("2026-05", "excluded", 20, 20)], D) is None
+
+
+def test_pip_low_target_three_months():
+    hist = [_h("2026-06", "yellow", 70, 50), _h("2026-05", "yellow", 70, 55), _h("2026-04", "yellow", 70, 40)]
+    r = pip_trigger(hist, D)
+    assert r["rule"] == "low_target" and r["months"] == ["2026-06", "2026-05", "2026-04"]
+    assert r["values"] == [50, 55, 40]
+
+
+def test_pip_target_none_never_counts():
+    hist = [_h("2026-06", "yellow", 70, 50), _h("2026-05", "yellow", 70, None), _h("2026-04", "yellow", 70, 40)]
+    assert pip_trigger(hist, D) is None
+
+
+def test_pip_low_total_checked_first():
+    hist = [_h("2026-06", "red", 50, 50), _h("2026-05", "red", 50, 50), _h("2026-04", "red", 50, 50)]
+    assert pip_trigger(hist, D)["rule"] == "low_total"
+
+
+def test_pip_year_boundary():
+    assert months_consecutive(["2027-01", "2026-12"])
+    assert months_consecutive(["2026-02", "2026-01", "2025-12"])
+    assert not months_consecutive(["2027-01", "2026-11"])
+    assert pip_trigger([_h("2027-01", "red", 50, 70), _h("2026-12", "red", 50, 70)], D)["rule"] == "low_total"
+
+
+def test_pip_result():
+    assert pip_result({"total": 66, "target": 61}, {"min_total": 65, "min_target": 60}) == "passed"
+    assert pip_result({"total": None, "target": 61}, {"min_total": 65, "min_target": 60}) == "failed"
+    assert pip_result({"total": 66, "target": 59}, {"min_total": 65, "min_target": 60}) == "failed"
+    assert pip_result({"total": 65, "target": 60}, {"min_total": 65, "min_target": 60}) == "passed"

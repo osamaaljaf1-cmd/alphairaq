@@ -220,3 +220,45 @@ def closeable(year: int, month: int, today: date, s: dict) -> bool:
     """A month closes on day ``close_after_days`` of the next month (Baghdad)."""
     ny, nm = (year + 1, 1) if month == 12 else (year, month + 1)
     return today >= date(ny, nm, max(1, int(float(s["close_after_days"]))))
+
+
+# ---------------------------------------------------------------- phase 3: PIP trigger and result rules
+NEVER_COUNT = frozenset({"insufficient", "excluded"})
+
+
+def months_consecutive(months: list[str]) -> bool:
+    """Newest first; each month must be the calendar month before the one before it."""
+    idx = [int(m[:4]) * 12 + int(m[5:7]) - 1 for m in months]
+    return all(a - b == 1 for a, b in zip(idx, idx[1:]))
+
+
+def _pip_run(window: list[dict], key: str, goal: float) -> bool:
+    return all(
+        r["status"] not in NEVER_COUNT and r[key] is not None and float(r[key]) < goal
+        for r in window
+    )
+
+
+def pip_trigger(history: list[dict], s: dict) -> Optional[dict]:
+    """The PIP rule that fires for one rep, or None. ``history`` is the closed months, newest first.
+    low_total is checked first: N consecutive months with total below pip_low_total, or N consecutive
+    months with target below pip_target_pct (N = pip_low_months / pip_target_months)."""
+    for rule, key, goal_key, n_key in (
+            ("low_total", "total", "pip_low_total", "pip_low_months"),
+            ("low_target", "target", "pip_target_pct", "pip_target_months")):
+        n = int(s[n_key])
+        window = history[:n]
+        if n <= 0 or len(window) < n:
+            continue
+        months = [r["month"] for r in window]
+        if _pip_run(window, key, float(s[goal_key])) and months_consecutive(months):
+            return {"rule": rule, "months": months, "values": [r[key] for r in window]}
+    return None
+
+
+def pip_result(numbers: dict, goals: dict) -> str:
+    """'passed' only when both the total and the target are present and reach their goals."""
+    total, target = numbers.get("total"), numbers.get("target")
+    if total is None or target is None:
+        return "failed"
+    return "passed" if float(total) >= float(goals["min_total"]) and float(target) >= float(goals["min_target"]) else "failed"
