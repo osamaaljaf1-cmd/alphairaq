@@ -7,7 +7,7 @@ from datetime import timedelta
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -24,7 +24,7 @@ from services import rep_pip, rep_scorecard as svc
 from services.access import require_admin
 from services.area_scope import _areas_for_reps
 from services.permission_check import has_permission
-from services.scorecard_math import DEFAULTS, LEVELS, OVERRIDABLE, closeable, coerce, effective, validate
+from services.scorecard_math import DEFAULTS, LEVELS, OVERRIDABLE, closeable, coerce, effective, pip_result, validate
 
 logger = logging.getLogger(__name__)
 
@@ -174,6 +174,18 @@ async def settings_log(rep_id: Optional[int] = None, db: AsyncSession = Depends(
 STATUS_ORDER = {"red": 0, "yellow": 1, "green": 2, "insufficient": 3, "excluded": 4}
 
 
+async def _with_names(db: AsyncSession, cards: List[dict]) -> List[dict]:
+    """Closed cards whose stored JSON lacks rep_name get it from representatives (one query)."""
+    missing = {c["representative_id"] for c in cards if not c.get("rep_name")}
+    if missing:
+        names = dict((await db.execute(select(Representatives.id, Representatives.name)
+                                       .where(Representatives.id.in_(list(missing))))).all())
+        for c in cards:
+            if not c.get("rep_name"):
+                c["rep_name"] = names.get(c["representative_id"])
+    return cards
+
+
 def _sorted(cards: List[dict]) -> List[dict]:
     return sorted(cards, key=lambda c: (STATUS_ORDER.get(c["status"], 5) >= 3, c["total"] if c["total"] is not None else 999, c.get("rep_name") or ""))
 
@@ -187,7 +199,7 @@ async def month_cards(month: Optional[str] = None, db: AsyncSession = Depends(ge
     key = svc.month_key(y, m)
     rows = await svc.closed_rows(db, key, team)
     if rows:
-        return {"month": key, "closed": True, "reps": _sorted([svc.row_card(r) for r in rows])}
+        return {"month": key, "closed": True, "reps": _sorted(await _with_names(db, [svc.row_card(r) for r in rows]))}
     cards = await svc.compute_month(db, y, m, team, today_baghdad())
     return {"month": key, "closed": False, "reps": _sorted(list(cards.values()))}
 
@@ -212,7 +224,7 @@ async def rep_detail(rep_id: int, months: int = Query(6, ge=1, le=24), db: Async
     await _rep_or_404(db, rep_id)
     today = today_baghdad()
     current = (await svc.compute_month(db, today.year, today.month, [rep_id], today)).get(rep_id)
-    history = [svc.row_card(r) for r in (await svc.closed_rows(db, None, [rep_id]))[:months]]
+    history = await _with_names(db, [svc.row_card(r) for r in (await svc.closed_rows(db, None, [rep_id]))[:months]])
     return {"current": current, "history": history}
 
 
@@ -239,6 +251,7 @@ async def warnings(db: AsyncSession = Depends(get_db), current_user: UserRespons
                 name = svc.parse_card_json(r.card_json).get("rep_name")
                 out.append({"representative_id": r.representative_id, "rep_name": name, "manager_name": managers.get(r.representative_id),
                             "status": r.status, "total": r.total, "month": r.month, "live": False})
+        await _with_names(db, out)
     today = today_baghdad()
     live_cards = (await svc.compute_month(db, today.year, today.month, team, today)).values() if today.day > svc.LIVE_WARNING_AFTER_DAY else []
     for c in live_cards:
@@ -321,7 +334,10 @@ async def get_pip(pip_id: int, db: AsyncSession = Depends(get_db), current_user:
 
 @router.get("/pips/{pip_id}/report")
 async def pip_report(pip_id: int, db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
-    _, team = await _viewer(db, current_user)
+    """Admin, or the rep's own manager only (other roles that may view the page do not get it)."""
+    role, team = await _viewer(db, current_user)
+    if role not in (None, "admin", "manager"):
+        raise HTTPException(status_code=403, detail="تقرير الإيقاف للمسؤول ومدير المندوب فقط")
     pip = await _pip_or_404(db, pip_id, team)
     if pip.status != "failed":
         raise HTTPException(status_code=409, detail="التقرير لخطة لم تنجح فقط")
@@ -329,9 +345,12 @@ async def pip_report(pip_id: int, db: AsyncSession = Depends(get_db), current_us
 
 
 class PipGoalsIn(BaseModel):
-    min_total: Optional[float] = None
-    min_target: Optional[float] = None
+    """Only the written notes are editable. The numeric goals are company-wide (pip_low_total,
+    pip_target_pct, copied at draft time): no manager can soften or harden them for one rep."""
+    model_config = ConfigDict(extra="forbid")
     notes: Optional[List[str]] = None
+    min_total: Any = None  # declared only to refuse it with a clear message
+    min_target: Any = None
 
 
 @router.put("/pips/{pip_id}")
@@ -339,15 +358,11 @@ async def put_pip(pip_id: int, data: PipGoalsIn, db: AsyncSession = Depends(get_
                   current_user: UserResponse = Depends(get_current_user)):
     _, team = await _editor(db, current_user)
     pip = await _pip_or_404(db, pip_id, team)
+    if {"min_total", "min_target"} & data.model_fields_set:
+        raise HTTPException(status_code=422, detail="الأهداف الرقمية عامة للشركة (من الإعدادات) وما تتغير لمندوب واحد")
     if pip.status != "draft":
         raise HTTPException(status_code=409, detail="الخطة مو مسودة")
     goals = rep_pip.full_goals(pip.goals_json, await svc.company_settings(db))
-    for k in ("min_total", "min_target"):
-        v = getattr(data, k)
-        if v is not None:
-            if not 0 <= v <= 100:
-                raise HTTPException(status_code=422, detail="الهدف لازم يكون بين 0 و100")
-            goals[k] = v
     if data.notes is not None:
         notes = [n.strip() for n in data.notes if n and n.strip()]
         if len(notes) > 3 or any(len(n) > 300 for n in notes):
@@ -392,11 +407,18 @@ async def put_checkpoint(pip_id: int, week: int, data: PipNoteIn, db: AsyncSessi
         RepPipCheckpoints.pip_id == pip.id, RepPipCheckpoints.week == week))).scalars().first()
     if cp is None:
         raise HTTPException(status_code=404, detail="هذا الأسبوع مو موجود بالخطة")
-    if len(data.note) > 1000:
+    if cp.rep_ack_at is not None:  # what the rep acknowledged is evidence: it no longer changes
+        raise HTTPException(status_code=409, detail="المندوب اطّلع على الملاحظة")
+    note = data.note.strip()
+    if not note:
+        raise HTTPException(status_code=422, detail="اكتب الملاحظة")
+    if len(note) > 1000:
         raise HTTPException(status_code=422, detail="الملاحظة طويلة")
-    numbers = await rep_pip.live_numbers(db, pip.representative_id, today_baghdad())
-    cp.note, cp.numbers_json = data.note.strip() or None, json.dumps(numbers, ensure_ascii=False, default=str)
-    cp.checked_at, cp.checked_by = svc.now_utc(), str(current_user.id)
+    if cp.numbers_json is None:  # the numbers are frozen at the first save; later edits keep them
+        numbers = await rep_pip.live_numbers(db, pip.representative_id, today_baghdad())
+        cp.numbers_json = json.dumps(numbers, ensure_ascii=False, default=str)
+        cp.checked_at = svc.now_utc()
+    cp.note, cp.checked_by = note, str(current_user.id)
     await rep_pip.notify(db, [await rep_pip.rep_user_id(db, pip.representative_id)], "pip", pip.id,
                          f"مراجعة الأسبوع {week} من خطة تحسين الأداء")
     await db.commit()
@@ -411,6 +433,7 @@ async def cancel_pip(pip_id: int, data: PipNoteIn, db: AsyncSession = Depends(ge
     if pip.status not in rep_pip.OPEN:
         raise HTTPException(status_code=409, detail="الخطة انتهت")
     pip.status, pip.result_note, pip.closed_at = "cancelled", data.note.strip() or None, svc.now_utc()
+    pip.closed_by = str(current_user.id)
     await db.commit()
     return await rep_pip.pip_out(db, pip)
 
@@ -429,9 +452,21 @@ async def close_pip(pip_id: int, data: PipCloseIn, db: AsyncSession = Depends(ge
         raise HTTPException(status_code=422, detail="النتيجة لازم تكون نجح أو لم ينجح")
     if pip.status != "active":
         raise HTTPException(status_code=409, detail="الخطة مو فعّالة")
-    if not pip.ends_on or today_baghdad().isoformat() < pip.ends_on:
+    today = today_baghdad()
+    if not pip.ends_on or today.isoformat() < pip.ends_on:
         raise HTTPException(status_code=422, detail="الخطة بعدها ما خلصت")
-    pip.status, pip.result_note, pip.closed_at = data.result, data.note.strip() or None, svc.now_utc()
+    note = data.note.strip()
+    if data.result == "failed" and not note:
+        raise HTTPException(status_code=422, detail="اكتب سبب القرار")
+    if len(note) > 1000:
+        raise HTTPException(status_code=422, detail="الملاحظة طويلة")
+    # the decision is evidence: the live numbers and the system's suggestion as they were when decided
+    numbers = await rep_pip.live_numbers(db, pip.representative_id, today)
+    goals = rep_pip.full_goals(pip.goals_json, await svc.company_settings(db))
+    pip.result_json = json.dumps({"result": data.result, "numbers": numbers, "suggestion": pip_result(numbers, goals),
+                                  "decided_on": today.isoformat(), "note": note or None}, ensure_ascii=False, default=str)
+    pip.status, pip.result_note, pip.closed_at = data.result, note or None, svc.now_utc()
+    pip.closed_by = str(current_user.id)
     await db.commit()
     return await rep_pip.pip_out(db, pip)
 
@@ -443,10 +478,17 @@ async def _my_rep(db: AsyncSession, user: UserResponse) -> Optional[Representati
         Representatives.user_id == str(user.id)))).scalars().first()
 
 
+_REP_FIELDS = ("id", "representative_id", "rep_name", "status", "trigger", "goals", "started_on", "ends_on",
+               "manager_signed_at", "rep_signed_at", "result_note", "closed_at", "created_at", "checkpoints")
+_REP_CHECKPOINT_FIELDS = ("week", "due_on", "note", "numbers", "checked_at", "rep_ack_at")
+
+
 def _rep_view(d: dict) -> dict:
-    d.pop("suggestion", None)
-    d.pop("suggestion_numbers", None)
-    return d
+    """What the rep sees of his own plan: an allow-list, so a field added later never leaks
+    (no suggestion, decision internals or user ids)."""
+    out = {k: d.get(k) for k in _REP_FIELDS}
+    out["checkpoints"] = [{k: c.get(k) for k in _REP_CHECKPOINT_FIELDS} for c in d.get("checkpoints") or []]
+    return out
 
 
 async def _my_pip_or_404(db: AsyncSession, user: UserResponse, pip_id: int) -> RepPips:

@@ -171,6 +171,16 @@ def test_pip_year_boundary():
 
 def test_pip_result():
     assert pip_result({"total": 66, "target": 61}, {"min_total": 65, "min_target": 60}) == "passed"
-    assert pip_result({"total": None, "target": 61}, {"min_total": 65, "min_target": 60}) == "failed"
+    assert pip_result({"total": 66, "target": 61, "status": "green"}, {"min_total": 65, "min_target": 60}) == "passed"
     assert pip_result({"total": 66, "target": 59}, {"min_total": 65, "min_target": 60}) == "failed"
     assert pip_result({"total": 65, "target": 60}, {"min_total": 65, "min_target": 60}) == "passed"
+
+
+def test_pip_result_thin_data_gives_no_suggestion():
+    """Missing numbers or a thin live month never suggest 'failed' (anti-goal: thin data must say so)."""
+    g = {"min_total": 65, "min_target": 60}
+    assert pip_result({"total": None, "target": 61}, g) is None
+    assert pip_result({"total": 66, "target": None}, g) is None
+    assert pip_result({"total": 40, "target": 10, "status": "insufficient"}, g) is None
+    assert pip_result({"total": 40, "target": 10, "status": "excluded"}, g) is None
+    assert pip_result({"total": 40, "target": 10, "status": "red"}, g) == "failed"

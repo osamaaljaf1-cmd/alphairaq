@@ -3,7 +3,7 @@ weekly checkpoints with frozen numbers, closing. Nothing starts by itself: a tri
 from __future__ import annotations
 
 import json
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from typing import List, Optional
 
 from sqlalchemy import select, text
@@ -16,6 +16,7 @@ from models.rep_scorecard import RepPipCheckpoints, RepPips
 from models.representatives import Representatives
 from models.user_assignments import User_assignments
 from services import rep_scorecard as sc
+from services.coaching_brief import BAGHDAD
 from services.coaching_insights import today_baghdad
 from services.scorecard_math import pip_result, pip_trigger
 
@@ -81,9 +82,22 @@ async def notify(db: AsyncSession, user_ids, kind: str, pip_id: int, message: st
 
 
 async def manager_user_ids(db: AsyncSession, rep_id: int) -> List[str]:
-    rows = await db.execute(select(User_assignments.user_id).where(
-        User_assignments.assignment_type == "manager", User_assignments.assigned_rep_id == rep_id))
-    return [str(r[0]) for r in rows.all()]
+    """The responsible manager's own login: Representatives.user_id of the assignment's manager_rep_id.
+    The assignment row's user_id is whoever saved it (the admin, from the Permissions page), so it is
+    only a fallback when the manager rep has no user (same rule as routers/order_deliveries)."""
+    rows = (await db.execute(select(User_assignments.user_id, User_assignments.manager_rep_id).where(
+        User_assignments.assignment_type == "manager", User_assignments.assigned_rep_id == rep_id))).all()
+    mgr_ids = [m for _, m in rows if m is not None]
+    users = {}
+    if mgr_ids:
+        users = dict((await db.execute(select(Representatives.id, Representatives.user_id)
+                                       .where(Representatives.id.in_(mgr_ids)))).all())
+    out: List[str] = []
+    for assign_uid, mgr_rep_id in rows:
+        uid = users.get(mgr_rep_id) or assign_uid
+        if uid and str(uid) not in out:
+            out.append(str(uid))
+    return out
 
 
 async def admin_user_ids(db: AsyncSession) -> List[str]:
@@ -102,7 +116,7 @@ async def check_triggers(db: AsyncSession, year: int, month: int) -> int:
     open PIP only gets the new months added to it. Returns the drafts created."""
     await ensure_tables(db)
     key = sc.month_key(year, month)
-    rows = [r for r in await sc.closed_rows(db) if r.month <= key]
+    rows = await sc.closed_rows(db)  # every closed month: a rep acts only when ``key`` is his newest
     by_rep: dict = {}
     for r in rows:  # closed_rows is newest first
         by_rep.setdefault(r.representative_id, []).append(r)
@@ -115,7 +129,7 @@ async def check_triggers(db: AsyncSession, year: int, month: int) -> int:
     await ensure_event_tables(db)  # it commits on first use: never inside the savepoint below
     for rep_id, rrows in by_rep.items():
         if not rrows or rrows[0].month != key:
-            continue  # the run starts at the month just closed
+            continue  # the run starts at the month just closed, and only when it is the rep's newest
         history = [{"month": r.month, "status": r.status, "total": r.total, "target": _target_raw(r.card_json)} for r in rrows]
         trig = pip_trigger(history, company)
         if trig is None:
@@ -155,6 +169,20 @@ def _iso(d) -> Optional[str]:
     return d.isoformat() if d else None
 
 
+def baghdad_day(dt) -> Optional[date]:
+    """The Baghdad calendar day of a stored timestamp (naive values are UTC, as SQLite returns them)."""
+    if dt is None:
+        return None
+    if isinstance(dt, str):
+        try:
+            dt = datetime.fromisoformat(dt)
+        except ValueError:
+            return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(BAGHDAD).date()
+
+
 async def pip_out(db: AsyncSession, pip: RepPips) -> dict:
     cps = (await db.execute(select(RepPipCheckpoints).where(RepPipCheckpoints.pip_id == pip.id)
                             .order_by(RepPipCheckpoints.week))).scalars().all()
@@ -166,7 +194,8 @@ async def pip_out(db: AsyncSession, pip: RepPips) -> dict:
         "started_on": pip.started_on, "ends_on": pip.ends_on,
         "manager_signed_at": _iso(pip.manager_signed_at), "manager_signed_by": pip.manager_signed_by,
         "rep_signed_at": _iso(pip.rep_signed_at), "result_note": pip.result_note,
-        "closed_at": _iso(pip.closed_at), "created_at": _iso(pip.created_at),
+        "closed_at": _iso(pip.closed_at), "closed_by": pip.closed_by, "created_at": _iso(pip.created_at),
+        "result": read_dict(pip.result_json) or None,
         "checkpoints": [{"week": c.week, "due_on": c.due_on, "note": c.note,
                          "numbers": json.loads(c.numbers_json) if c.numbers_json else None,
                          "checked_at": _iso(c.checked_at), "checked_by": c.checked_by,
@@ -175,9 +204,8 @@ async def pip_out(db: AsyncSession, pip: RepPips) -> dict:
     }
     today = today_baghdad()
     if pip.status == "active" and pip.ends_on and today.isoformat() >= pip.ends_on:
-        live = (await sc.compute_month(db, today.year, today.month, [pip.representative_id], today)).get(pip.representative_id) or {}
-        numbers = {"total": live.get("total"), "target": ((live.get("subs") or {}).get("target") or {}).get("raw")}
-        out["suggestion"] = pip_result(numbers, goals)
+        numbers = await live_numbers(db, pip.representative_id, today)
+        out["suggestion"] = pip_result(numbers, goals)  # None = «بيانات غير كافية», never "failed" by default
         out["suggestion_numbers"] = numbers
     return out
 
@@ -227,6 +255,7 @@ async def termination_report(db: AsyncSession, pip: RepPips) -> dict:
     from models.coaching import Coaching_sessions, Coaching_trainings
     from models.rep_scorecard import RepScorecardSettingLog
     from models.smart_alerts import SmartAlerts
+    from routers.coaching import _display_name
     from routers.coaching_insights import _managers_of, _warnings_for
     from services import report_engine
     from services.area_scope import _areas_for_reps
@@ -261,7 +290,15 @@ async def termination_report(db: AsyncSession, pip: RepPips) -> dict:
     trainings = (await db.execute(
         select(Coaching_trainings).where(Coaching_trainings.representative_id == rid)
         .order_by(Coaching_trainings.id).limit(200))).scalars().all()
-    effect = ((await _warnings_for(db, [rid], today_baghdad())) or {}).get(rid)
+    # the coaching effect as of the decision (closing day, else the plan's end), never the print day
+    effect_on = baghdad_day(pip.closed_at)
+    if effect_on is None and pip.ends_on:
+        try:
+            effect_on = date.fromisoformat(pip.ends_on[:10])
+        except ValueError:
+            effect_on = None
+    effect_on = effect_on or today_baghdad()
+    effect = ((await _warnings_for(db, [rid], effect_on)) or {}).get(rid)
 
     await report_engine.ensure_tables(db)
     alerts = (await db.execute(
@@ -271,9 +308,18 @@ async def termination_report(db: AsyncSession, pip: RepPips) -> dict:
         select(RepScorecardSettingLog).where(RepScorecardSettingLog.representative_id == rid)
         .order_by(RepScorecardSettingLog.id.desc()).limit(200))).scalars().all()
 
+    async def name_of(uid: Optional[str]) -> Optional[str]:
+        return (await _display_name(db, uid)) or None if uid else None
+
+    pip_d = await pip_out(db, pip)
+    pip_d["manager_signed_by_name"] = await name_of(pip.manager_signed_by)
+    if pip_d.get("result") is not None:  # who decided and when, next to what was decided
+        pip_d["result"]["closed_by_name"] = await name_of(pip.closed_by)
+        pip_d["result"]["closed_at"] = _iso(pip.closed_at)
+
     return {
         "rep": {"id": rid, "name": rep.name if rep else None, "manager_name": managers.get(rid), "areas": areas},
-        "pip": await pip_out(db, pip),
+        "pip": pip_d,
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "sections": {
             "target": target,
@@ -283,8 +329,10 @@ async def termination_report(db: AsyncSession, pip: RepPips) -> dict:
                 "sessions": [{"date": s.session_date, "overall_pct": s.overall_pct,
                               "development_area": s.development_area,
                               "prev_plan_compliance": s.prev_plan_compliance} for s in sessions],
-                "trainings": [{"topic": t.topic, "status": t.status, "created_at": _iso(t.created_at)} for t in trainings],
+                "trainings": [{"topic": t.topic, "status": t.status, "created_at": _iso(t.created_at),
+                               "check_result": t.check_result, "checked_at": _iso(t.checked_at)} for t in trainings],
                 "effect": effect,
+                "effect_on": effect_on.isoformat(),
             },
             "integrity": {"gps": gps, "samples": NO_DATA, "bonus_promises": NO_DATA},
             "credit": {"appointments": appts,

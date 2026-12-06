@@ -256,9 +256,11 @@ def pip_trigger(history: list[dict], s: dict) -> Optional[dict]:
     return None
 
 
-def pip_result(numbers: dict, goals: dict) -> str:
-    """'passed' only when both the total and the target are present and reach their goals."""
+def pip_result(numbers: dict, goals: dict) -> Optional[str]:
+    """The system's suggestion at the end of a PIP: 'passed' when the total and the target both reach
+    their goals, 'failed' when they are present and do not; None (no suggestion, «بيانات غير كافية»)
+    when either is missing or the live month is insufficient/excluded. Thin data never suggests failure."""
     total, target = numbers.get("total"), numbers.get("target")
-    if total is None or target is None:
-        return "failed"
+    if total is None or target is None or numbers.get("status") in NEVER_COUNT:
+        return None
     return "passed" if float(total) >= float(goals["min_total"]) and float(target) >= float(goals["min_target"]) else "failed"

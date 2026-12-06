@@ -83,6 +83,9 @@ class RepPips(Base):
     rep_signed_at = Column(DateTime(timezone=True), nullable=True)
     result_note = Column(Text, nullable=True)
     closed_at = Column(DateTime(timezone=True), nullable=True)
+    closed_by = Column(String, nullable=True)  # who closed or cancelled it
+    # the decision as evidence: {"result", "numbers": {"total", "target", "status"}, "suggestion", "decided_on", "note"}
+    result_json = Column(Text, nullable=True)
     created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
 
 
