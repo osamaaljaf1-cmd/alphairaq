@@ -490,7 +490,9 @@ async def close_month(db: AsyncSession, year: int, month: int, today: date) -> i
         await db.commit()
     except IntegrityError:  # another worker closed it at the same moment
         await db.rollback()
-        return 0
+        written = 0
+    from services import rep_pip  # here: rep_pip imports this module
+    await rep_pip.check_triggers(db, year, month)  # also when nothing was written: drafts are idempotent
     return written
 
 

@@ -3,6 +3,7 @@ overrides and their log, area difficulty. A manager works on his own team; other
 see everyone. Spec: docs/superpowers/specs/2026-12-02-rep-scorecard-design.md."""
 import json
 import logging
+from datetime import timedelta
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -13,13 +14,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from core.database import get_db
 from dependencies.auth import get_current_user
 from models.areas import Areas
-from models.rep_scorecard import AreaDifficulty, RepScorecardOverrides, RepScorecardSettingLog, RepScorecardSettings
+from models.rep_scorecard import AreaDifficulty, RepPipCheckpoints, RepPips, RepScorecardOverrides, RepScorecardSettingLog, RepScorecardSettings
 from models.representatives import Representatives
 from routers.coaching import _display_name
 from routers.coaching_insights import _managers_of, _month, _viewer
 from services.coaching_insights import today_baghdad
 from schemas.auth import UserResponse
-from services import rep_scorecard as svc
+from services import rep_pip, rep_scorecard as svc
 from services.access import require_admin
 from services.area_scope import _areas_for_reps
 from services.permission_check import has_permission
@@ -286,3 +287,141 @@ async def put_area_difficulty(data: AreaLevelIn, db: AsyncSession = Depends(get_
         row.level, row.set_by, row.set_at = data.level, str(current_user.id), svc.now_utc()
     await db.commit()
     return {"ok": True}
+
+
+# ---------------------------------------------------------------- PIP (phase 3)
+
+async def _pip_or_404(db: AsyncSession, pip_id: int, team: Optional[List[int]]) -> RepPips:
+    await rep_pip.ensure_tables(db)
+    pip = (await db.execute(select(RepPips).where(RepPips.id == pip_id))).scalars().first()
+    if pip is None or (team is not None and pip.representative_id not in team):
+        raise HTTPException(status_code=404, detail="الخطة غير موجودة")
+    return pip
+
+
+@router.get("/pips")
+async def list_pips(status: Optional[str] = None, db: AsyncSession = Depends(get_db),
+                    current_user: UserResponse = Depends(get_current_user)):
+    _, team = await _viewer(db, current_user)
+    await rep_pip.ensure_tables(db)
+    q = select(RepPips)
+    if team is not None:
+        q = q.where(RepPips.representative_id.in_(team or [-1]))
+    if status:
+        q = q.where(RepPips.status == status)
+    rows = (await db.execute(q.order_by(RepPips.id.desc()))).scalars().all()
+    return [await rep_pip.pip_out(db, p) for p in rows]
+
+
+@router.get("/pips/{pip_id}")
+async def get_pip(pip_id: int, db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
+    _, team = await _viewer(db, current_user)
+    return await rep_pip.pip_out(db, await _pip_or_404(db, pip_id, team))
+
+
+class PipGoalsIn(BaseModel):
+    min_total: Optional[float] = None
+    min_target: Optional[float] = None
+    notes: Optional[List[str]] = None
+
+
+@router.put("/pips/{pip_id}")
+async def put_pip(pip_id: int, data: PipGoalsIn, db: AsyncSession = Depends(get_db),
+                  current_user: UserResponse = Depends(get_current_user)):
+    _, team = await _editor(db, current_user)
+    pip = await _pip_or_404(db, pip_id, team)
+    if pip.status != "draft":
+        raise HTTPException(status_code=409, detail="الخطة مو مسودة")
+    goals = json.loads(pip.goals_json)
+    for k in ("min_total", "min_target"):
+        v = getattr(data, k)
+        if v is not None:
+            if not 0 <= v <= 100:
+                raise HTTPException(status_code=422, detail="الهدف لازم يكون بين 0 و100")
+            goals[k] = v
+    if data.notes is not None:
+        notes = [n.strip() for n in data.notes if n and n.strip()]
+        if len(notes) > 3 or any(len(n) > 300 for n in notes):
+            raise HTTPException(status_code=422, detail="أقصى شي 3 ملاحظات وكل ملاحظة 300 حرف")
+        goals["notes"] = notes
+    pip.goals_json = json.dumps(goals, ensure_ascii=False)
+    await db.commit()
+    return await rep_pip.pip_out(db, pip)
+
+
+@router.post("/pips/{pip_id}/activate")
+async def activate_pip(pip_id: int, db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
+    _, team = await _editor(db, current_user)
+    pip = await _pip_or_404(db, pip_id, team)
+    if pip.status != "draft":
+        raise HTTPException(status_code=409, detail="الخطة مو مسودة")
+    days = int((await svc.company_settings(db))["pip_days"])
+    start = today_baghdad()
+    pip.status, pip.started_on = "active", start.isoformat()
+    pip.ends_on = (start + timedelta(days=days)).isoformat()
+    pip.manager_signed_at, pip.manager_signed_by = svc.now_utc(), str(current_user.id)
+    for week, due in rep_pip.week_dates(start, days):
+        db.add(RepPipCheckpoints(pip_id=pip.id, week=week, due_on=due.isoformat()))
+    await rep_pip.notify(db, [await rep_pip.rep_user_id(db, pip.representative_id)], "pip", pip.id,
+                         f"بدأت خطة تحسين أداء لك وتنتهي بتاريخ {pip.ends_on}")
+    await db.commit()
+    return await rep_pip.pip_out(db, pip)
+
+
+class PipNoteIn(BaseModel):
+    note: str = ""
+
+
+@router.put("/pips/{pip_id}/checkpoints/{week}")
+async def put_checkpoint(pip_id: int, week: int, data: PipNoteIn, db: AsyncSession = Depends(get_db),
+                         current_user: UserResponse = Depends(get_current_user)):
+    _, team = await _editor(db, current_user)
+    pip = await _pip_or_404(db, pip_id, team)
+    if pip.status != "active":
+        raise HTTPException(status_code=409, detail="الخطة مو فعّالة")
+    cp = (await db.execute(select(RepPipCheckpoints).where(
+        RepPipCheckpoints.pip_id == pip.id, RepPipCheckpoints.week == week))).scalars().first()
+    if cp is None:
+        raise HTTPException(status_code=404, detail="هذا الأسبوع مو موجود بالخطة")
+    if len(data.note) > 1000:
+        raise HTTPException(status_code=422, detail="الملاحظة طويلة")
+    numbers = await rep_pip.live_numbers(db, pip.representative_id, today_baghdad())
+    cp.note, cp.numbers_json = data.note.strip() or None, json.dumps(numbers, ensure_ascii=False, default=str)
+    cp.checked_at, cp.checked_by = svc.now_utc(), str(current_user.id)
+    await rep_pip.notify(db, [await rep_pip.rep_user_id(db, pip.representative_id)], "pip", pip.id,
+                         f"مراجعة الأسبوع {week} من خطة تحسين الأداء")
+    await db.commit()
+    return await rep_pip.pip_out(db, pip)
+
+
+@router.post("/pips/{pip_id}/cancel")
+async def cancel_pip(pip_id: int, data: PipNoteIn, db: AsyncSession = Depends(get_db),
+                     current_user: UserResponse = Depends(get_current_user)):
+    _, team = await _editor(db, current_user)
+    pip = await _pip_or_404(db, pip_id, team)
+    if pip.status not in rep_pip.OPEN:
+        raise HTTPException(status_code=409, detail="الخطة انتهت")
+    pip.status, pip.result_note, pip.closed_at = "cancelled", data.note.strip() or None, svc.now_utc()
+    await db.commit()
+    return await rep_pip.pip_out(db, pip)
+
+
+class PipCloseIn(BaseModel):
+    result: str
+    note: str = ""
+
+
+@router.post("/pips/{pip_id}/close")
+async def close_pip(pip_id: int, data: PipCloseIn, db: AsyncSession = Depends(get_db),
+                    current_user: UserResponse = Depends(get_current_user)):
+    _, team = await _editor(db, current_user)
+    pip = await _pip_or_404(db, pip_id, team)
+    if data.result not in ("passed", "failed"):
+        raise HTTPException(status_code=422, detail="النتيجة لازم تكون نجح أو لم ينجح")
+    if pip.status != "active":
+        raise HTTPException(status_code=409, detail="الخطة مو فعّالة")
+    if not pip.ends_on or today_baghdad().isoformat() < pip.ends_on:
+        raise HTTPException(status_code=422, detail="الخطة بعدها ما خلصت")
+    pip.status, pip.result_note, pip.closed_at = data.result, data.note.strip() or None, svc.now_utc()
+    await db.commit()
+    return await rep_pip.pip_out(db, pip)
