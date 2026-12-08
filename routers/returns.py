@@ -417,6 +417,41 @@ async def delete_returns(
         raise HTTPException(status_code=500, detail="Internal server error")
 
 
+# ---------- Approve / reject (the printing user: approved = entered in Phenix) ----------
+class ReturnStatusIn(BaseModel):
+    status: str  # approved | rejected
+
+
+@router.post("/{id}/status")
+async def set_return_status(
+    id: int,
+    data: ReturnStatusIn,
+    current_user: UserResponse = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Approve or reject any return (not only one's own): needs «تعديل» on the returns page. The time is
+    kept (return_approvals): the Phenix sync keeps the app's deduction of a return not approved yet."""
+    from models.return_approvals import ReturnApprovals
+
+    if data.status not in ("approved", "rejected"):
+        raise HTTPException(status_code=422, detail="الحالة لازم تكون اعتماد أو رفض")
+    await require_permission(db, current_user, "returns", "edit")
+    ret = (await db.execute(select(Returns).where(Returns.id == id))).scalars().first()
+    if ret is None:
+        raise HTTPException(status_code=404, detail="المرتجع غير موجود")
+    conn = await db.connection()
+    await conn.run_sync(lambda c: ReturnApprovals.__table__.create(c, checkfirst=True))
+    ret.status = data.status
+    row = (await db.execute(select(ReturnApprovals).where(ReturnApprovals.return_id == id))).scalars().first()
+    now = datetime.now(timezone.utc)
+    if row is None:
+        db.add(ReturnApprovals(return_id=id, status=data.status, decided_at=now, decided_by=str(current_user.id)))
+    else:
+        row.status, row.decided_at, row.decided_by = data.status, now, str(current_user.id)
+    await db.commit()
+    return {"id": id, "status": data.status}
+
+
 # ---------- Apply return to customer debts ----------
 class ApplyToDebtItem(BaseModel):
     debt_id: int

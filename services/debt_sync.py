@@ -163,6 +163,29 @@ async def pending_collections(db: AsyncSession) -> Tuple[Dict[int, float], Dict[
             not_confirmed[debt_id] = not_confirmed.get(debt_id, 0.0) + float(amount)
         elif last_run is not None and handed_at is not None and _as_utc(handed_at) > last_run:
             recent[debt_id] = recent.get(debt_id, 0.0) + float(amount)
+    # A return deducted from an invoice in the app (debt_return_applications) is treated the same way:
+    # the printing user approves it once it is entered in Phenix. Not approved yet (pending): kept off the
+    # program's remaining. Approved since the last applied sync: one sync of grace. Rejected, or approved
+    # before that: the program is trusted (a rejected return's deduction is undone).
+    from models.debt_return_applications import Debt_return_applications
+    from models.return_approvals import ReturnApprovals
+    from models.returns import Returns
+
+    conn = await db.connection()
+    for t in (Returns, Debt_return_applications, ReturnApprovals):  # a fresh database may not have them yet
+        await conn.run_sync(lambda c, t=t: t.__table__.create(c, checkfirst=True))
+    rows = (await db.execute(
+        select(Debt_return_applications.debt_id, Debt_return_applications.amount_applied, Returns.status, ReturnApprovals.decided_at)
+        .join(Returns, Returns.id == Debt_return_applications.return_id)
+        .outerjoin(ReturnApprovals, ReturnApprovals.return_id == Returns.id)
+    )).all()
+    for debt_id, amount, status, decided_at in rows:
+        if not amount:
+            continue
+        if status in (None, "", "pending"):
+            not_confirmed[debt_id] = not_confirmed.get(debt_id, 0.0) + float(amount)
+        elif status == "approved" and last_run is not None and decided_at is not None and _as_utc(decided_at) > last_run:
+            recent[debt_id] = recent.get(debt_id, 0.0) + float(amount)
     return not_confirmed, recent
 
 
