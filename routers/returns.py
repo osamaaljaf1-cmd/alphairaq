@@ -530,11 +530,18 @@ async def apply_return_to_debts(
         if pharm_row:
             customer_name = (pharm_row.name or "").strip().lower()
 
+    # never more than the return is worth: its value (items) less what it already took off invoices or
+    # gave to payments — a return with no items is worth nothing here
+    from services.return_ledger import return_ledger
+
+    led = (await return_ledger(db, [id])).get(id) or {}
+    left = float(led.get("on_account") or 0.0)
+
     applied_count = 0
     total_applied = 0.0
     try:
         for app in request.applications:
-            if app.amount_applied <= 0:
+            if app.amount_applied <= 0 or left <= 0.005:
                 continue
             debt_result = await db.execute(select(Debts).where(Debts.id == app.debt_id))
             debt = debt_result.scalar_one_or_none()
@@ -546,7 +553,10 @@ async def apply_return_to_debts(
                     detail=f"القائمة {debt.invoice_number} لا تخص نفس زبون المرتجع",
                 )
 
-            applied = min(app.amount_applied, debt.remaining_amount)
+            applied = round(min(app.amount_applied, debt.remaining_amount, left), 2)
+            if applied <= 0:
+                continue
+            left -= applied
             new_remaining = round(debt.remaining_amount - applied, 2)
             debt.remaining_amount = max(new_remaining, 0)
             if debt.remaining_amount <= 0.01:
