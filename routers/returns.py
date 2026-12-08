@@ -19,6 +19,7 @@ from models.representatives import Representatives
 from models.debts import Debts
 from models.debt_return_applications import Debt_return_applications
 from services.permission_check import require_permission
+from services.return_undo import ReturnInUse
 
 # Set up logging
 logger = logging.getLogger(__name__)
@@ -376,12 +377,17 @@ async def delete_returnss_batch(
 
     try:
         for item_id in request.ids:
-            success = await service.delete(item_id, user_id=owner_filter)
+            try:
+                success = await service.delete(item_id, user_id=owner_filter)
+            except ReturnInUse as e:
+                raise HTTPException(status_code=409, detail=f"#{item_id}: {e}")
             if success:
                 deleted_count += 1
         
         logger.info(f"Batch deleted {deleted_count} returnss successfully")
         return {"message": f"Successfully deleted {deleted_count} returnss", "deleted_count": deleted_count}
+    except HTTPException:
+        raise
     except Exception as e:
         await db.rollback()
         logger.error(f"Error in batch delete: {str(e)}", exc_info=True)
@@ -403,7 +409,10 @@ async def delete_returns(
     service = ReturnsService(db)
     try:
         owner_filter = await _delete_owner_filter(db, current_user)
-        success = await service.delete(id, user_id=owner_filter)
+        try:
+            success = await service.delete(id, user_id=owner_filter)
+        except ReturnInUse as e:
+            raise HTTPException(status_code=409, detail=str(e))
         if not success:
             logger.warning(f"Returns with id {id} not found for deletion")
             raise HTTPException(status_code=404, detail="Returns not found")
@@ -420,23 +429,6 @@ async def delete_returns(
 # ---------- Approve / reject (the printing user: approved = entered in Phenix) ----------
 class ReturnStatusIn(BaseModel):
     status: str  # approved | rejected
-
-
-async def _restore_return_deductions(db: AsyncSession, return_id: int) -> None:
-    """A rejected return gives back what it took off invoices (debt_return_applications), like cancelling a
-    payment does. The rows stay (the ledger shows them as given back); the return being rejected marks it."""
-    rows = (await db.execute(select(Debt_return_applications).where(Debt_return_applications.return_id == return_id))).scalars().all()
-    for app in rows:
-        debt = (await db.execute(select(Debts).where(Debts.id == app.debt_id))).scalar_one_or_none()
-        if debt is None:
-            continue
-        debt.remaining_amount = round(max(min(debt.remaining_amount + float(app.amount_applied or 0), debt.amount), 0), 2)
-        if debt.remaining_amount >= debt.amount - 0.01:
-            debt.status = "unpaid"
-        elif debt.remaining_amount <= 0.01:
-            debt.status = "paid"
-        else:
-            debt.status = "partial"
 
 
 @router.post("/{id}/status")
@@ -462,14 +454,13 @@ async def set_return_status(
     if was == "rejected" and data.status != "rejected":
         raise HTTPException(status_code=409, detail="المرتجع مرفوض ورجع مبلغه للقائمة؛ إذا لازم سجّله من جديد")
     if data.status == "rejected" and was != "rejected":
-        # taken in a payment's «مرتجعات»: its value is inside that payment, so it can't just go back
-        from services.return_credits import used as payment_uses
+        from services.return_undo import ReturnInUse, check_not_used, give_back_deductions
 
-        uses = (await payment_uses(db, "return", [id])).get(id, [])
-        if uses:
-            nums = "، ".join(f"#{u['payment_id']}" for u in uses)
-            raise HTTPException(status_code=409, detail=f"المرتجع مستخدم بالدفعة {nums}؛ ألغِ الدفعة أولاً ثم ارفضه")
-        await _restore_return_deductions(db, id)
+        try:
+            await check_not_used(db, id, "ارفضه")
+        except ReturnInUse as e:
+            raise HTTPException(status_code=409, detail=str(e))
+        await give_back_deductions(db, id)
     ret.status = data.status
     row = (await db.execute(select(ReturnApprovals).where(ReturnApprovals.return_id == id))).scalars().first()
     now = datetime.now(timezone.utc)

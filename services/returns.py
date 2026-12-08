@@ -142,6 +142,14 @@ class ReturnsService:
             if not obj:
                 logger.warning(f"Returns {obj_id} not found for deletion")
                 return False
+            # what it took off invoices goes back (a rejected one already gave it back); refused while a
+            # payment that took it in «مرتجعات» stands
+            from services.return_undo import check_not_used, forget_deductions, give_back_deductions
+
+            await check_not_used(self.db, obj_id, "احذفه")
+            if (obj.status or "") != "rejected":
+                await give_back_deductions(self.db, obj_id)
+            await forget_deductions(self.db, obj_id)
             await self.db.execute(sa_delete(Return_items).where(Return_items.return_id == obj_id))
             await self.db.delete(obj)
             await self.db.commit()
