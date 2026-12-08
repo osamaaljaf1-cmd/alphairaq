@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import Dict, Iterable, List, Optional
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from models.debt_return_applications import Debt_return_applications
@@ -67,4 +67,21 @@ async def return_ledger(db: AsyncSession, return_ids: Iterable[int]) -> Dict[int
             "used": uses.get(rid, []),  # taken in payments («مرتجعات»), not cancelled
             "on_account": None if val is None else round(max(val - applied - spent, 0.0), 2),
         }
+    return out
+
+
+async def returns_applied_by_debt(db: AsyncSession, debt_ids: Iterable[int]) -> Dict[int, float]:
+    """Per invoice (debt id): the returns deducted from it (debt_return_applications), a rejected return left
+    out — shown on the payment receipt beside the invoice's value."""
+    ids = [int(i) for i in set(debt_ids)]
+    if not ids:
+        return {}
+    rows = (await db.execute(
+        select(Debt_return_applications.debt_id, Debt_return_applications.amount_applied)
+        .join(Returns, Returns.id == Debt_return_applications.return_id)
+        .where(Debt_return_applications.debt_id.in_(ids), func.coalesce(Returns.status, "") != "rejected")
+    )).all()
+    out: Dict[int, float] = {}
+    for did, amount in rows:
+        out[did] = round(out.get(did, 0.0) + float(amount or 0), 2)
     return out

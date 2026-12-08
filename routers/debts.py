@@ -55,6 +55,7 @@ class DebtResponse(BaseModel):
     notes: Optional[str] = None
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
+    returns_applied: float = 0  # returns deducted from this invoice (filled by /unpaid only)
 
     class Config:
         from_attributes = True
@@ -438,7 +439,11 @@ async def get_unpaid_debts(
     """Get all unpaid/partial debts for a customer (within the caller's scope)"""
     await _ensure_customer_visible(db, current_user, customer_name)
     service = DebtsService(db)
-    return await service.get_unpaid_by_customer(customer_name)
+    debts = await service.get_unpaid_by_customer(customer_name)
+    from services.return_ledger import returns_applied_by_debt
+
+    off = await returns_applied_by_debt(db, [d.id for d in debts])
+    return [DebtResponse.model_validate(d).model_copy(update={"returns_applied": off.get(d.id, 0.0)}) for d in debts]
 
 
 # ---------- Template Download (MUST be before /{debt_id} to avoid route conflict) ----------

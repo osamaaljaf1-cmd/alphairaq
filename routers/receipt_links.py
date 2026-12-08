@@ -95,6 +95,7 @@ class PublicReceiptItem(BaseModel):
     invoice_number: str
     original_amount: float
     amount_applied: float
+    returns_applied: float = 0  # returns deducted from this invoice before (rejected ones left out)
 
 
 class PublicReceipt(BaseModel):
@@ -163,15 +164,19 @@ async def public_receipt(
     if payment is None:
         raise not_found
 
-    rows = await db.execute(
-        select(Debts.invoice_number, Debts.amount, PaymentDetails.amount_applied)
+    rows = (await db.execute(
+        select(Debts.id, Debts.invoice_number, Debts.amount, PaymentDetails.amount_applied)
         .join(PaymentDetails, PaymentDetails.debt_id == Debts.id)
         .where(PaymentDetails.payment_id == payment.id)
         .order_by(PaymentDetails.id)
-    )
+    )).all()
+    from services.return_ledger import returns_applied_by_debt
+
+    off = await returns_applied_by_debt(db, [r[0] for r in rows])
     items = [
-        PublicReceiptItem(invoice_number=str(inv), original_amount=amt, amount_applied=applied)
-        for inv, amt, applied in rows.all()
+        PublicReceiptItem(invoice_number=str(inv), original_amount=amt, amount_applied=applied,
+                          returns_applied=off.get(did, 0.0))
+        for did, inv, amt, applied in rows
     ]
 
     # The note for the customer lives in its own table, which may not exist yet
