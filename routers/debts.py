@@ -1005,6 +1005,22 @@ async def customer_returns(
             for r in rets]
 
 
+@router.get("/payment-links")
+async def payment_links_for_customer(
+    customer_name: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: UserResponse = Depends(get_current_user),
+):
+    """The payments history: each payment's invoices and the returns it used (services/payment_links).
+    Same customer scope as the payments list."""
+    from services.payment_links import payment_links
+
+    scoped_names = await _visible_customer_names(db, current_user)
+    if scoped_names is not None and normalize_name(customer_name) not in scoped_names:
+        return {"payments": {}, "returns": {}}
+    return await payment_links(db, customer_name)
+
+
 @router.get("/customer-credits")
 async def customer_credits(
     customer_name: str,
