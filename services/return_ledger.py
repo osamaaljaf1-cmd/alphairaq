@@ -22,7 +22,7 @@ _EPS = 0.005
 
 
 async def return_ledger(db: AsyncSession, return_ids: Iterable[int]) -> Dict[int, dict]:
-    """Per return id: {value, items, applications: [{debt_id, invoice_number, amount}], applied_total, on_account}."""
+    """Per return id: {rejected, value, items, applications: [{debt_id, invoice_number, amount}], applied_total, on_account}."""
     ids = [int(i) for i in set(return_ids)]
     if not ids:
         return {}
@@ -59,13 +59,15 @@ async def return_ledger(db: AsyncSession, return_ids: Iterable[int]) -> Dict[int
             val: Optional[float] = round(value.get(rid, 0.0), 2)
         else:
             val = applied if applied > _EPS else None  # items lost: what was deducted is all that is known
+        rejected = (returns[rid].status or "") == "rejected"
         out[rid] = {
+            "rejected": rejected,  # its deductions were given back to the invoices (routers/returns set_return_status)
             "value": val,
             "items": count.get(rid, 0),
             "applications": apps.get(rid, []),
             "applied_total": applied,
             "used": uses.get(rid, []),  # taken in payments («مرتجعات»), not cancelled
-            "on_account": None if val is None else round(max(val - applied - spent, 0.0), 2),
+            "on_account": 0.0 if rejected else (None if val is None else round(max(val - applied - spent, 0.0), 2)),
         }
     return out
 

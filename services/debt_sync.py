@@ -166,7 +166,7 @@ async def pending_collections(db: AsyncSession) -> Tuple[Dict[int, float], Dict[
     # A return deducted from an invoice in the app (debt_return_applications) is treated the same way:
     # the printing user approves it once it is entered in Phenix. Not approved yet (pending): kept off the
     # program's remaining. Approved since the last applied sync: one sync of grace. Rejected, or approved
-    # before that: the program is trusted (a rejected return's deduction is undone).
+    # before that: the program is trusted (rejecting gives the deduction back at once in the app).
     from models.debt_return_applications import Debt_return_applications
     from models.return_approvals import ReturnApprovals
     from models.returns import Returns
