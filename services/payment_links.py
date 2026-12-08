@@ -65,12 +65,14 @@ async def payment_links(db: AsyncSession, customer_name: str) -> dict:
                func.coalesce(Returns.status, "") != "rejected")
         .order_by(Debt_return_applications.id)
     )).all()
-    off: Dict[int, float] = {}
-    for _, did, amount, _ in apps:
-        off[did] = round(off.get(did, 0.0) + float(amount or 0), 2)
+    def off_before(did: int, paid_at) -> float:
+        """returns off the invoice when this payment was made (a later one is not shown on it)"""
+        return round(sum(float(a or 0) for _, d, a, at in apps if d == did and _utc(at) <= _utc(paid_at)), 2)
+
     for pid, did, applied, inv, amt in details:
         out[pid]["items"].append({"debt_id": did, "invoice_number": str(inv), "original_amount": amt,
-                                  "amount_applied": round(float(applied or 0), 2), "returns_applied": off.get(did, 0.0)})
+                                  "amount_applied": round(float(applied or 0), 2),
+                                  "returns_applied": off_before(did, pays[pid].created_at)})
 
     # payments on each invoice, oldest first, cancelled ones out
     on_debt: Dict[int, List[Payments]] = {}

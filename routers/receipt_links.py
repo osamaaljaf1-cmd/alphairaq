@@ -172,7 +172,7 @@ async def public_receipt(
     )).all()
     from services.return_ledger import returns_applied_by_debt
 
-    off = await returns_applied_by_debt(db, [r[0] for r in rows])
+    off = await returns_applied_by_debt(db, [r[0] for r in rows], before=payment.created_at)
     items = [
         PublicReceiptItem(invoice_number=str(inv), original_amount=amt, amount_applied=applied,
                           returns_applied=off.get(did, 0.0))

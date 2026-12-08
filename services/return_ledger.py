@@ -7,6 +7,7 @@ Returns saved before 2026-12-06 lost their items (a schema bug): their value is 
 else unknown (None) — never guessed."""
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from typing import Dict, Iterable, List, Optional
 
 from sqlalchemy import func, select
@@ -72,18 +73,28 @@ async def return_ledger(db: AsyncSession, return_ids: Iterable[int]) -> Dict[int
     return out
 
 
-async def returns_applied_by_debt(db: AsyncSession, debt_ids: Iterable[int]) -> Dict[int, float]:
+async def returns_applied_by_debt(db: AsyncSession, debt_ids: Iterable[int], before: Optional[datetime] = None) -> Dict[int, float]:
     """Per invoice (debt id): the returns deducted from it (debt_return_applications), a rejected return left
-    out — shown on the payment receipt beside the invoice's value."""
+    out — shown on the payment receipt beside the invoice's value. ``before``: only those made by then (a
+    payment's receipt shows the returns that were off the invoice when it was paid, not a later one)."""
     ids = [int(i) for i in set(debt_ids)]
     if not ids:
         return {}
     rows = (await db.execute(
-        select(Debt_return_applications.debt_id, Debt_return_applications.amount_applied)
+        select(Debt_return_applications.debt_id, Debt_return_applications.amount_applied, Debt_return_applications.created_at)
         .join(Returns, Returns.id == Debt_return_applications.return_id)
         .where(Debt_return_applications.debt_id.in_(ids), func.coalesce(Returns.status, "") != "rejected")
     )).all()
     out: Dict[int, float] = {}
-    for did, amount in rows:
+    for did, amount, at in rows:
+        if before is not None and naive_utc(at) > naive_utc(before):
+            continue
         out[did] = round(out.get(did, 0.0) + float(amount or 0), 2)
     return out
+
+
+def naive_utc(t: Optional[datetime]) -> datetime:
+    """Naive UTC for comparing times (sqlite gives naive UTC, Postgres aware); None sorts first."""
+    if t is None:
+        return datetime.min
+    return t.astimezone(timezone.utc).replace(tzinfo=None) if t.tzinfo else t
