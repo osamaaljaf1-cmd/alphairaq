@@ -207,6 +207,12 @@ app.add_middleware(
 )
 # MODULE_MIDDLEWARE_END
 
+# Compress responses (JSON lists like pharmacies/orders shrink ~10x, which is what makes pages open fast on a
+# phone / iPad connection). Small replies are left alone; Starlette skips text/event-stream by itself.
+from starlette.middleware.gzip import GZipMiddleware
+
+app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=5)
+
 
 # Add exception handler for all exceptions except HTTPException (معطّل مؤقتاً)
 # @app.exception_handler(Exception)
