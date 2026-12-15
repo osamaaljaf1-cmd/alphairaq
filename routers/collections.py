@@ -21,7 +21,7 @@ import logging
 from datetime import date, datetime, timedelta, timezone
 from typing import Dict, List, Optional
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
 from sqlalchemy import select, and_, or_, false, func
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -40,6 +40,7 @@ from models.representatives import Representatives
 from schemas.auth import UserResponse
 from services.area_scope import get_customer_scope, get_scoped_pharmacy_names
 from services.customer_names import name_sql, normalize_name
+from services.permission_check import resolve_user_role
 
 logger = logging.getLogger(__name__)
 
@@ -90,6 +91,7 @@ class CollectionsResponse(BaseModel):
     today_count: int
     upcoming_count: int
     total: int
+    can_close: bool = False  # the caller may close an appointment (admin / accounting)
 
 
 def _as_utc(ts: Optional[datetime]) -> Optional[datetime]:
@@ -443,7 +445,62 @@ async def get_upcoming_collections(
         today_count=today_count,
         upcoming_count=upcoming_count,
         total=len(items),
+        can_close=await _can_close(db, current_user),
     )
+
+
+# who may close an appointment by hand: the customer paid at the accountant (in the accounting
+# program) and the app still shows the date to the reps and managers
+_CLOSE_ROLES = {"admin", "accounting"}
+
+
+async def _can_close(db: AsyncSession, current_user: UserResponse) -> bool:
+    role = await resolve_user_role(db, current_user)
+    return role is None or role in _CLOSE_ROLES  # None: a bootstrap account outside the role system
+
+
+class CloseAppointmentRequest(BaseModel):
+    key: str  # an item's key from /upcoming: "<visit id>-<YYYY-MM-DD>"
+    reason: Optional[str] = None
+
+
+@router.post("/close")
+async def close_appointment(
+    data: CloseAppointmentRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: UserResponse = Depends(get_current_user),
+):
+    """Take one appointment off the open lists for everybody (upcoming, notifications, the daily
+    plan). The visit and its date stay in the history and the reports. Admin and accounting only."""
+    if not await _can_close(db, current_user):
+        raise HTTPException(status_code=403, detail="إغلاق الموعد للمسؤول والحسابات فقط")
+    log_part, _, day_part = data.key.partition("-")
+    try:
+        log_id, day = int(log_part), date.fromisoformat(day_part)
+    except ValueError:
+        raise HTTPException(status_code=422, detail="موعد غير صحيح")
+    await ensure_appointments_table(db)
+    log = await db.get(Activity_logs, log_id)
+    if log is None or log.visit_type != "debt_follow_up":
+        raise HTTPException(status_code=404, detail="الموعد غير موجود")
+    dates = set(
+        (await db.execute(select(CollectionAppointments.collection_date).where(CollectionAppointments.log_id == log_id))).scalars()
+    ) or {log.collection_date}
+    if day not in dates:
+        raise HTTPException(status_code=404, detail="الموعد غير موجود")
+    exists = (
+        await db.execute(
+            select(CollectionAppointmentDismissals.id).where(
+                CollectionAppointmentDismissals.log_id == log_id, CollectionAppointmentDismissals.collection_date == day
+            )
+        )
+    ).first()
+    if not exists:
+        reason = (data.reason or "").strip()[:500] or None
+        db.add(CollectionAppointmentDismissals(
+            log_id=log_id, collection_date=day, dismissed_by=current_user.name or current_user.email or current_user.id, reason=reason))
+        await db.commit()
+    return {"ok": True, "key": data.key}
 
 
 @router.get("/notifications")
