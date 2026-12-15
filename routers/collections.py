@@ -91,6 +91,9 @@ class CollectionsResponse(BaseModel):
     today_count: int
     upcoming_count: int
     total: int
+    # customers with an open appointment due today or earlier, one per customer (services.cycle_plan's
+    # "مواعيد استحصال" for the same day): the one count both screens show
+    due_customers: int = 0
     can_close: bool = False  # the caller may close an appointment (admin / accounting)
 
 
@@ -364,7 +367,7 @@ async def _open_appointments(db: AsyncSession, current_user: UserResponse, last_
     if user_id:
         resolved = [r for r in resolved if r["log"].user_id == user_id]
     resolved.sort(key=lambda r: (r["date"], r["log"].id))
-    today = date.today()
+    today = datetime.now(_LOCAL_TZ).date()  # an Iraq day (the server runs on UTC)
     visited_at = await _visits_on_due_dates(db, resolved, today)
     reps = await _rep_names(db, {l.user_id for r in resolved for l in r.get("chain", [r["log"]])})
     for r in resolved:
@@ -395,7 +398,7 @@ async def get_upcoming_collections(
     current_user: UserResponse = Depends(get_current_user),
 ):
     """Open collection appointments: overdue, today's and those within days_ahead days."""
-    today = date.today()
+    today = datetime.now(_LOCAL_TZ).date()  # an Iraq day (the server runs on UTC)
     resolved = await _open_appointments(db, current_user, today + timedelta(days=days_ahead), user_id)
 
     items: List[CollectionItem] = []
@@ -445,6 +448,7 @@ async def get_upcoming_collections(
         today_count=today_count,
         upcoming_count=upcoming_count,
         total=len(items),
+        due_customers=len({r["log"].pharmacy_id or f"name:{r['log'].pharmacy_name}" for r in resolved if r["date"] <= today}),
         can_close=await _can_close(db, current_user),
     )
 
@@ -512,7 +516,7 @@ async def get_collection_notifications(
 
     Same open appointments and scoping as /upcoming (a rep/manager only their own
     customers; admin/accounting and other roles everything)."""
-    today = date.today()
+    today = datetime.now(_LOCAL_TZ).date()  # an Iraq day (the server runs on UTC)
     tomorrow = today + timedelta(days=1)
     resolved = await _open_appointments(db, current_user, tomorrow)
 

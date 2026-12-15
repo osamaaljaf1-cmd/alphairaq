@@ -240,8 +240,10 @@ async def set_import_aliases(data: SetAliasesRequest, db: AsyncSession = Depends
 # order of the period in the database instead:
 #   * a sale is an order once it is printed (printed / delivering / delivered), and it belongs to the
 #     day it was printed (Baghdad time): created 30/10, printed 1/11 = a November sale;
-#   * the order count and the active pharmacies still go by the day the order was created;
-#   * approved returns of the period are taken off, valued at the item's current price.
+#   * the order count and the active pharmacies still go by the day the order was created (rejected
+#     and cancelled orders left out);
+#   * approved returns of the period are taken off, valued at the item's current price, and belong to
+#     the rep who entered them (services.metrics: the same rule on every screen).
 COUNTED_ORDER_STATUSES = ("printed", "delivering", "delivered")
 _BAGHDAD = timezone(timedelta(hours=3))
 
@@ -260,7 +262,7 @@ class AchievementBucket(BaseModel):
 class AchievementResponse(BaseModel):
     year: int
     months: List[int]
-    orders_count: int  # every order of the period, whatever its status
+    orders_count: int  # orders entered in the period, rejected / cancelled left out
     counted_orders_count: int
     gross_total: float  # sum of the counted orders' totals
     returns_count: int
@@ -283,9 +285,11 @@ async def get_achievement(
     from models.orders import Orders
     from models.order_items import Order_items
     from models.products import Products
+    from models.representatives import Representatives
     from models.returns import Returns
     from services.access import require_view_any, visible_records
     from services.permission_check import resolve_user_role
+    from services.metrics import NOT_ENTERED_STATUSES
 
     try:
         month_list = sorted({int(m) for m in months.split(",") if m.strip()})
@@ -302,6 +306,10 @@ async def get_achievement(
     end = datetime(end_y, end_m, 1, tzinfo=_BAGHDAD).astimezone(timezone.utc)
     start = start.astimezone(timezone.utc)
 
+    rep_user_id = None
+    if representative_id is not None and role != "rep":
+        rep_user_id = (await db.execute(select(Representatives.user_id).where(Representatives.id == representative_id))).scalar()
+
     def scoped(model, user_ids, where, day=None):
         day = model.created_at if day is None else day
         conds = [day >= start, day < end]
@@ -313,12 +321,15 @@ async def get_achievement(
             elif user_ids is not None:
                 conds.append(model.user_id.in_(user_ids or {""}))
             if representative_id is not None:
-                conds.append(model.representative_id == representative_id)
+                if model is Returns:  # a return comes off the sales of the rep who entered it
+                    conds.append(model.user_id == (rep_user_id or ""))
+                else:
+                    conds.append(model.representative_id == representative_id)
         return conds
 
     o_ids, o_where = await visible_records(db, current_user, Orders)
     order_rows = (await db.execute(
-        select(Orders.id, Orders.pharmacy_id).where(*scoped(Orders, o_ids, o_where))
+        select(Orders.id, Orders.pharmacy_id).where(*scoped(Orders, o_ids, o_where), Orders.status.notin_(NOT_ENTERED_STATUSES))
     )).all()
     active = {pharmacy_id for _, pharmacy_id in order_rows if pharmacy_id is not None}
 

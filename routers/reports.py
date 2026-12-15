@@ -31,6 +31,7 @@ from services.access import require_admin, require_view_any
 from services.area_scope import _areas_for_reps, get_customer_scope
 from services.coaching_brief import month_bounds
 from services.coaching_insights import DONE_STATUSES, month_achievement, net_sales_by_rep
+from services.metrics import achievement_pct
 from services.customer_classification import pharmacy_name_keys
 from services.customer_names import normalize_name
 from services.permission_check import has_permission, resolve_user_role
@@ -137,10 +138,11 @@ async def list_alerts(
     rows = [a for a in (await db.execute(q)).scalars().all()
             if (scope.unrestricted or scope.covers(a.area_id, a.rep_id)) and focus.alert(a)]
     rows.sort(key=lambda a: (SEVERITY_ORDER.get(a.severity, 9), a.status == "tasked", -(a.amount or 0), a.id))
+    total, critical = len(rows), sum(1 for a in rows if a.severity == "critical")  # before the list is cut
     rows = rows[:limit]
     names = await _names(db, rows)
     last_run = (await db.execute(select(func.max(engine.ReportJobRuns.finished_at)))).scalar()
-    return {"items": [_alert_out(a, names) for a in rows], "last_run": last_run}
+    return {"items": [_alert_out(a, names) for a in rows], "last_run": last_run, "total": total, "critical": critical}
 
 
 # ---------------------------------------------------------------- reps
@@ -371,12 +373,13 @@ async def summary(month: Optional[str] = None, rep_id: Optional[int] = None, are
     ids = {r["representative_id"] for r in reps}
     target = sum((v.get("target_amount") or 0) for k, v in ach["reps"].items() if k in ids)
     net = sum(r["net_sales"] for r in reps)
-    crit = [a for a in (await db.execute(select(SmartAlerts).where(SmartAlerts.status == "open", SmartAlerts.severity == "critical"))).scalars().all()
-            if (scope.unrestricted or scope.covers(a.area_id, a.rep_id)) and focus.alert(a)]
+    open_alerts = [a for a in (await db.execute(select(SmartAlerts).where(SmartAlerts.status == "open"))).scalars().all()
+                   if (scope.unrestricted or scope.covers(a.area_id, a.rep_id)) and focus.alert(a)]
+    crit = [a for a in open_alerts if a.severity == "critical"]
     return {"month": data["month"],
             "adherence_pct": round(kept / planned * 100, 1) if planned else None,
-            "net_sales": net, "target": round(target), "target_pct": round(net / target * 100, 1) if target else None,
-            "collected": sum(r["collected"] for r in reps), "critical_alerts": len(crit)}
+            "net_sales": net, "target": round(target), "target_pct": achievement_pct(net, target),
+            "collected": sum(r["collected"] for r in reps), "critical_alerts": len(crit), "open_alerts": len(open_alerts)}
 
 
 # ---------------------------------------------------------------- returns ranking

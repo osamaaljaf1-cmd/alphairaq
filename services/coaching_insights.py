@@ -100,26 +100,16 @@ def _printed_day():
 
 
 async def net_sales_by_rep(db: AsyncSession, start: datetime, end: datetime) -> dict[int, float]:
-    out: dict[int, float] = {}
-    for rid, total in (await db.execute(
-        select(Orders.representative_id, func.sum(Orders.total_amount)).where(
-            Orders.status.in_(COUNTED_ORDER_STATUSES), _printed_day() >= start, _printed_day() < end,
-        ).group_by(Orders.representative_id)
-    )).all():
-        if rid is not None:
-            out[rid] = float(total or 0)
-    for rid, qty, price in (await db.execute(
-        select(Returns.representative_id, Returns.quantity, Products.price)
-        .outerjoin(Products, Products.id == Returns.product_id)
-        .where(Returns.status == "approved", Returns.created_at >= start, Returns.created_at < end)
-    )).all():
-        if rid is not None:
-            out[rid] = out.get(rid, 0.0) - (price or 0) * (qty or 0)
-    return out
+    """Per rep: sales - the returns they entered (services.metrics, the one definition)."""
+    from services import metrics
+
+    return await metrics.net_sales_by_rep(db, start, end)
 
 
 async def month_achievement(db: AsyncSession, year: int, month: int) -> dict:
     """Per rep: target amount, net sales, target %. Per product: each rep's % of its quantity target."""
+    from services import metrics
+
     start, end = month_bounds(year, month)
     overall: dict[int, float] = {}
     qty_targets: dict[int, dict[int, float]] = {}
@@ -136,24 +126,20 @@ async def month_achievement(db: AsyncSession, year: int, month: int) -> dict:
     for rid, pid, qty in (await db.execute(
         select(Orders.representative_id, Order_items.product_id, func.sum(Order_items.quantity + func.coalesce(Order_items.gift_qty, 0)))
         .join(Orders, Orders.id == Order_items.order_id)  # the pieces toward the target count the free bonus too
-        .where(Orders.status.in_(COUNTED_ORDER_STATUSES), _printed_day() >= start, _printed_day() < end)
+        .where(*metrics.sale_conds(start, end))
         .group_by(Orders.representative_id, Order_items.product_id)
     )).all():
         sold[(rid, pid)] = float(qty or 0)
-    for rid, pid, qty in (await db.execute(
-        select(Returns.representative_id, Returns.product_id, Returns.quantity).where(
-            Returns.status == "approved", Returns.created_at >= start, Returns.created_at < end)
-    )).all():
-        sold[(rid, pid)] = sold.get((rid, pid), 0.0) - float(qty or 0)
+    for rid, pid, qty, _ in await metrics.returns_rows(db, start, end):  # charged to the rep who entered it
+        sold[(rid, pid)] = sold.get((rid, pid), 0.0) - qty
     net = await net_sales_by_rep(db, start, end)
 
     reps: dict[int, dict] = {}
     products: dict[int, dict[int, float]] = {}
     for rid in set(overall) | set(qty_targets):
-        derived = sum(q * (prices.get(p) or 0) for p, q in qty_targets.get(rid, {}).items())
-        target = derived if derived > 0 else overall.get(rid)  # as on the Target page
+        target = metrics.target_amount(qty_targets.get(rid, {}), prices, overall.get(rid))  # as on the Target page
         reps[rid] = {"target_amount": target, "net_sales": net.get(rid, 0.0),
-                     "target_pct": round(net.get(rid, 0.0) / target * 100, 1) if target else None}
+                     "target_pct": metrics.achievement_pct(net.get(rid, 0.0), target)}
         for p, q in qty_targets.get(rid, {}).items():
             products.setdefault(p, {})[rid] = round(sold.get((rid, p), 0.0) / q * 100, 1)
     return {"reps": reps, "products": products, "qty_targets": qty_targets}
