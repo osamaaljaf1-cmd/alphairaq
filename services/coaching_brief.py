@@ -24,6 +24,7 @@ from models.rep_targets import RepTargets
 from models.returns import Returns
 from services.area_scope import _areas_for_reps
 from services.customer_names import normalize_name
+from services.customer_status import active_filter
 
 BAGHDAD = timezone(timedelta(hours=3))
 COUNTED_ORDER_STATUSES = ("printed", "delivering", "delivered")
@@ -61,7 +62,7 @@ async def rep_pharmacies(db: AsyncSession, representative_id: int) -> list[tuple
     conds = [Pharmacies.representative_id == representative_id]
     if area_ids:
         conds.append(Pharmacies.area_id.in_(area_ids))
-    rows = (await db.execute(select(Pharmacies.id, Pharmacies.name).where(or_(*conds)))).all()
+    rows = (await db.execute(select(Pharmacies.id, Pharmacies.name).where(or_(*conds), active_filter(Pharmacies)))).all()
     return [(pid, name or "") for pid, name in rows]
 
 

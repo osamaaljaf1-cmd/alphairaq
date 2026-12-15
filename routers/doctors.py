@@ -1,5 +1,6 @@
 import json
 import logging
+from datetime import date, datetime
 from typing import List, Optional
 
 
@@ -33,7 +34,6 @@ class DoctorsData(BaseModel):
     area: Optional[str] = None
     area_id: Optional[int] = None
     representative_id: Optional[int] = None
-    status: Optional[str] = None
     notes: Optional[str] = None
 
 
@@ -47,7 +47,6 @@ class DoctorsUpdateData(BaseModel):
     area: Optional[str] = None
     area_id: Optional[int] = None
     representative_id: Optional[int] = None
-    status: Optional[str] = None
     notes: Optional[str] = None
 
 
@@ -63,6 +62,12 @@ class DoctorsResponse(BaseModel):
     area_id: Optional[int] = None
     representative_id: Optional[int] = None
     status: Optional[str] = None
+    is_active: Optional[bool] = None
+    deactivation_reason: Optional[str] = None
+    deactivation_note: Optional[str] = None
+    deactivated_by: Optional[str] = None
+    deactivated_at: Optional[datetime] = None
+    reactivate_on: Optional[date] = None
     notes: Optional[str] = None
 
     class Config:
@@ -363,56 +368,16 @@ async def update_doctors(
         raise HTTPException(status_code=500, detail="Internal server error")
 
 
+_NO_DELETE = "ما ينحذف الطبيب: ألغِ تفعيله مع ذكر السبب (يبقى تاريخه بالتقارير)"
+
+
 @router.delete("/batch")
-async def delete_doctorss_batch(
-    request: DoctorsBatchDeleteRequest,
-    current_user: UserResponse = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
-):
-    """Delete multiple doctorss by their IDs (requires can_delete permission
-    on the customers page — this endpoint previously had no auth at all)"""
-    await require_permission(db, current_user, "customers", "delete")
-    logger.debug(f"Batch deleting {len(request.ids)} doctorss")
-
-    service = DoctorsService(db)
-    deleted_count = 0
-
-    try:
-        for item_id in request.ids:
-            success = await service.delete(item_id)
-            if success:
-                deleted_count += 1
-        
-        logger.info(f"Batch deleted {deleted_count} doctorss successfully")
-        return {"message": f"Successfully deleted {deleted_count} doctorss", "deleted_count": deleted_count}
-    except Exception as e:
-        await db.rollback()
-        logger.error(f"Error in batch delete: {str(e)}", exc_info=True)
-        raise HTTPException(status_code=500, detail="Batch delete failed")
+async def delete_doctors_batch(current_user: UserResponse = Depends(get_current_user)):
+    """A doctor is never deleted: it is deactivated with a reason (routers/customer_status.py)."""
+    raise HTTPException(status_code=409, detail=_NO_DELETE)
 
 
 @router.delete("/{id}")
-async def delete_doctors(
-    id: int,
-    current_user: UserResponse = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
-):
-    """Delete a single doctors by ID (requires can_delete permission on the
-    customers page — this endpoint previously had no auth at all)"""
-    await require_permission(db, current_user, "customers", "delete")
-    logger.debug(f"Deleting doctors with id: {id}")
-
-    service = DoctorsService(db)
-    try:
-        success = await service.delete(id)
-        if not success:
-            logger.warning(f"Doctors with id {id} not found for deletion")
-            raise HTTPException(status_code=404, detail="Doctors not found")
-        
-        logger.info(f"Doctors {id} deleted successfully")
-        return {"message": "Doctors deleted successfully", "id": id}
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Error deleting doctors {id}: {str(e)}", exc_info=True)
-        raise HTTPException(status_code=500, detail="Internal server error")
+async def delete_doctors(id: int, current_user: UserResponse = Depends(get_current_user)):
+    """A doctor is never deleted: it is deactivated with a reason (routers/customer_status.py)."""
+    raise HTTPException(status_code=409, detail=_NO_DELETE)

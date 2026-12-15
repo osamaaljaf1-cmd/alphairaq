@@ -29,6 +29,7 @@ from schemas.auth import UserResponse
 from services.permission_check import require_permission
 from services.company_scope import allowed_product_ids
 from models.products import Products
+from services.customer_status import require_active
 
 logger = logging.getLogger(__name__)
 
@@ -96,6 +97,7 @@ async def submit_order(
     done = await _existing(db, key, me)
     if done is not None:
         return {"order_id": done, "duplicate": True}
+    await require_active(db, data.pharmacy_id, data.doctor_id, "طلب جديد")
 
     # 2. an identical order from the same person moments ago, under another key
     if not data.confirm_duplicate:

@@ -1,5 +1,6 @@
 import json
 import logging
+from datetime import date, datetime
 from typing import List, Optional
 
 
@@ -35,7 +36,6 @@ class PharmaciesData(BaseModel):
     area_id: Optional[int] = None
     contact_person: Optional[str] = None
     representative_id: Optional[int] = None
-    status: Optional[str] = None
     credit_limit: Optional[float] = None
 
 
@@ -49,7 +49,6 @@ class PharmaciesUpdateData(BaseModel):
     area_id: Optional[int] = None
     contact_person: Optional[str] = None
     representative_id: Optional[int] = None
-    status: Optional[str] = None
     credit_limit: Optional[float] = None
 
 
@@ -65,6 +64,12 @@ class PharmaciesResponse(BaseModel):
     contact_person: Optional[str] = None
     representative_id: Optional[int] = None
     status: Optional[str] = None
+    is_active: Optional[bool] = None
+    deactivation_reason: Optional[str] = None
+    deactivation_note: Optional[str] = None
+    deactivated_by: Optional[str] = None
+    deactivated_at: Optional[datetime] = None
+    reactivate_on: Optional[date] = None
     credit_limit: Optional[float] = None
 
     class Config:
@@ -477,56 +482,16 @@ async def update_pharmacies(
         raise HTTPException(status_code=500, detail="Internal server error")
 
 
+_NO_DELETE = "ما ينحذف الصيدلية: ألغِ تفعيله مع ذكر السبب (يبقى تاريخه بالتقارير)"
+
+
 @router.delete("/batch")
-async def delete_pharmaciess_batch(
-    request: PharmaciesBatchDeleteRequest,
-    current_user: UserResponse = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
-):
-    """Delete multiple pharmaciess by their IDs (requires can_delete permission
-    on the customers page — this endpoint previously had no auth at all)"""
-    await require_permission(db, current_user, "customers", "delete")
-    logger.debug(f"Batch deleting {len(request.ids)} pharmaciess")
-
-    service = PharmaciesService(db)
-    deleted_count = 0
-
-    try:
-        for item_id in request.ids:
-            success = await service.delete(item_id)
-            if success:
-                deleted_count += 1
-        
-        logger.info(f"Batch deleted {deleted_count} pharmaciess successfully")
-        return {"message": f"Successfully deleted {deleted_count} pharmaciess", "deleted_count": deleted_count}
-    except Exception as e:
-        await db.rollback()
-        logger.error(f"Error in batch delete: {str(e)}", exc_info=True)
-        raise HTTPException(status_code=500, detail="Batch delete failed")
+async def delete_pharmacies_batch(current_user: UserResponse = Depends(get_current_user)):
+    """A pharmacie is never deleted: it is deactivated with a reason (routers/customer_status.py)."""
+    raise HTTPException(status_code=409, detail=_NO_DELETE)
 
 
 @router.delete("/{id}")
-async def delete_pharmacies(
-    id: int,
-    current_user: UserResponse = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
-):
-    """Delete a single pharmacies by ID (requires can_delete permission on the
-    customers page — this endpoint previously had no auth at all)"""
-    await require_permission(db, current_user, "customers", "delete")
-    logger.debug(f"Deleting pharmacies with id: {id}")
-
-    service = PharmaciesService(db)
-    try:
-        success = await service.delete(id)
-        if not success:
-            logger.warning(f"Pharmacies with id {id} not found for deletion")
-            raise HTTPException(status_code=404, detail="Pharmacies not found")
-        
-        logger.info(f"Pharmacies {id} deleted successfully")
-        return {"message": "Pharmacies deleted successfully", "id": id}
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Error deleting pharmacies {id}: {str(e)}", exc_info=True)
-        raise HTTPException(status_code=500, detail="Internal server error")
+async def delete_pharmacies(id: int, current_user: UserResponse = Depends(get_current_user)):
+    """A pharmacie is never deleted: it is deactivated with a reason (routers/customer_status.py)."""
+    raise HTTPException(status_code=409, detail=_NO_DELETE)

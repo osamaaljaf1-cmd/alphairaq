@@ -29,6 +29,7 @@ from sqlalchemy.sql.selectable import Join
 from models.app_users import App_users
 from models.audit_log import AuditLog
 from models.debts import Debts
+from models.doctors import Doctors
 from models.order_items import Order_items
 from models.orders import Orders
 from models.payments import Payments
@@ -46,7 +47,7 @@ HIDDEN_EVERYWHERE = (Orders, Debts)
 # with it stay whole: hidden only when a query starts from it (its own list, count, get by id),
 # never inside a query that starts from orders / items / invoices and joins it
 HIDDEN_AS_SUBJECT = (Pharmacies, Products)
-AUDITED = {Orders, Order_items, Pharmacies, Debts, Products, App_users, Representatives, Payments, Returns}
+AUDITED = {Orders, Order_items, Pharmacies, Doctors, Debts, Products, App_users, Representatives, Payments, Returns}
 _HIDDEN = {"password_hash"}  # never copied into the log
 _MAX_TEXT = 300  # long values (images as text, long notes) are cut in the log
 
@@ -185,6 +186,8 @@ def _changes(state) -> Tuple[dict, dict]:
 
 
 def _action(before: dict, after: dict) -> str:
+    if "is_active" in after:  # services/customer_status.py
+        return "reactivate" if after["is_active"] else "deactivate"
     if "deleted_at" in after:
         return "delete" if after["deleted_at"] else "restore"
     if after.get("status") == "canceled" and "canceled_at" in after:
@@ -236,17 +239,31 @@ def _write(session, flush_context):
 
 
 # ---------- the new columns on the existing tables ----------
+_STATUS_COLS = ["is_active", "deactivation_reason", "deactivation_note", "deactivated_by", "deactivated_at", "reactivate_on"]
 _NEW_COLUMNS = {
     "orders": ["deleted_at", "deleted_by", "canceled_at", "canceled_by", "cancel_reason"],
-    "pharmacies": ["deleted_at", "deleted_by"],
+    "pharmacies": ["deleted_at", "deleted_by"] + _STATUS_COLS,
+    "doctors": _STATUS_COLS,
     "debts": ["deleted_at", "deleted_by"],
     "products": ["deleted_at", "deleted_by"],
 }
 
 
+def _col_type(col: str, pg: bool) -> str:
+    if col == "is_active":
+        return "BOOLEAN"
+    if col == "reactivate_on":
+        return "DATE"
+    if col.endswith("_at"):
+        return "TIMESTAMP WITH TIME ZONE" if pg else "DATETIME"
+    return "VARCHAR"
+
+
 def ensure_columns(sync_conn) -> None:
-    """Add the soft-delete / cancel columns to existing tables (a fresh database gets them from
-    create_all). Nullable columns: no rewrite of the table, nothing else touched."""
+    """Add the soft-delete / cancel / deactivation columns to existing tables (a fresh database gets
+    them from create_all). Nullable columns, no default: no rewrite of the table, nothing else touched.
+    Then the old «حظر» of a pharmacy / doctor becomes a deactivation (services/customer_status.py,
+    reason legacy_blocked), once: only rows that never had is_active."""
     insp = sa_inspect(sync_conn)
     pg = sync_conn.dialect.name == "postgresql"
     for table, cols in _NEW_COLUMNS.items():
@@ -256,10 +273,11 @@ def ensure_columns(sync_conn) -> None:
         for col in cols:
             if col in have:
                 continue
-            is_time = col.endswith("_at")
-            if pg:
-                typ = "TIMESTAMP WITH TIME ZONE" if is_time else "VARCHAR"
-                sync_conn.execute(text(f'ALTER TABLE "{table}" ADD COLUMN IF NOT EXISTS "{col}" {typ}'))
-            else:
-                sync_conn.execute(text(f'ALTER TABLE "{table}" ADD COLUMN "{col}" {"DATETIME" if is_time else "VARCHAR"}'))
+            exists = " IF NOT EXISTS" if pg else ""
+            sync_conn.execute(text(f'ALTER TABLE "{table}" ADD COLUMN{exists} "{col}" {_col_type(col, pg)}'))
             logger.info("Added column %s.%s", table, col)
+    for table in ("pharmacies", "doctors"):
+        if insp.has_table(table) and "status" in {c["name"] for c in sa_inspect(sync_conn).get_columns(table)}:
+            sync_conn.execute(text(
+                f"UPDATE {table} SET is_active = false, deactivation_reason = 'legacy_blocked', status = 'inactive' "
+                "WHERE status = 'blocked' AND is_active IS NULL"))

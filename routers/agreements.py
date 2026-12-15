@@ -17,6 +17,7 @@ from models.doctors import Doctors
 from models.products import Products
 from services.agreements import AgreementsService
 from services.permission_check import require_permission
+from services.customer_status import require_active
 
 # Set up logging
 logger = logging.getLogger(__name__)
@@ -352,6 +353,7 @@ async def create_agreements(
     agreements page — this endpoint previously had no auth at all)"""
     await require_permission(db, current_user, "agreements", "add")
     logger.debug(f"Creating new agreements with data: {data}")
+    await require_active(db, data.pharmacy_id, data.doctor_id, "اتفاقية جديدة")
     await ensure_no_active_conflict(db, data.pharmacy_id, data.product_id, data.status)
 
     service = AgreementsService(db)

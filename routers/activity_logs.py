@@ -14,6 +14,7 @@ from dependencies.auth import get_current_user
 from schemas.auth import UserResponse
 from services.access import require_view_any, visible_user_ids
 from services.permission_check import require_permission
+from services.customer_status import require_active
 
 # Set up logging
 logger = logging.getLogger(__name__)
@@ -177,6 +178,7 @@ async def log_doctor_visit(
     doctor_visits page — this endpoint previously had no permission check)"""
     await require_permission(db, current_user, "doctor_visits", "add")
     logger.debug(f"Logging doctor visit: doctor_id={data.doctor_id}, user={current_user.id}")
+    await require_active(db, doctor_id=data.doctor_id, what="زيارة جديدة")
 
     service = Activity_logsService(db)
     try:
@@ -221,6 +223,9 @@ async def log_pharmacy_visit(
     check)"""
     await require_permission(db, current_user, "pharmacy_visits", "add")
     logger.debug(f"Logging pharmacy visit: pharmacy_id={data.pharmacy_id}, user={current_user.id}")
+    # a closed pharmacy that still owes money is still followed up for its debt
+    if (data.visit_type or "") != "debt_follow_up":
+        await require_active(db, pharmacy_id=data.pharmacy_id, what="زيارة جديدة")
     if data.shelf:
         from sqlalchemy import select as _select
         from models.products import Products

@@ -35,6 +35,7 @@ from models.products import Products
 from services.coaching_brief import BAGHDAD, COUNTED_ORDER_STATUSES, _as_utc
 from services.customer_classification import overdue_by_pharmacy, pharmacy_name_keys
 from services.customer_names import name_sql, normalize_name
+from services.customer_status import active_filter
 
 PENDING_STATUSES_EXCLUDED = ("rejected", "refused", "canceled", "cancelled") + COUNTED_ORDER_STATUSES
 
@@ -81,7 +82,9 @@ class Snapshot:
         b = cls()
         ids = set(pharmacy_ids) if pharmacy_ids is not None else None
         types = dict((await db.execute(select(Customer_types.pharmacy_id, Customer_types.customer_type))).all())
-        q = select(Pharmacies.id, Pharmacies.name, Pharmacies.area, Pharmacies.area_id, Pharmacies.representative_id)
+        # an inactive customer raises no alert (services/customer_status.py)
+        q = select(Pharmacies.id, Pharmacies.name, Pharmacies.area, Pharmacies.area_id, Pharmacies.representative_id).where(
+            active_filter(Pharmacies))
         for pid, name, area, area_id, rep in (await db.execute(q)).all():
             if ids is not None and pid not in ids:
                 continue

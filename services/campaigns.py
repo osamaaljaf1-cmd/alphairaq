@@ -34,6 +34,7 @@ from models.representatives import Representatives
 from models.shelf import Shelf_counts
 from services.coaching_brief import BAGHDAD, COUNTED_ORDER_STATUSES, _as_utc
 from services.shelf_consumption import deliveries
+from services.customer_status import active_filter
 
 GAME_ROLES = ("rep", "sales")  # medical reps (doctors) join in the doctors phase
 UPLIFT = 1.2  # a goal from the rep's own history asks 20% more
@@ -165,7 +166,7 @@ async def warehouses_of(db: AsyncSession, rep: Representatives) -> List[tuple]:
     from routers.coaching import _rep_area_groups  # late: routers import this module
 
     area_ids = {a for g in await _rep_area_groups(db, rep.id) for a in g["area_ids"]}
-    rows = (await db.execute(select(Pharmacies.id, Pharmacies.name).where(Pharmacies.area_id.in_(area_ids or {-1})))).all()
+    rows = (await db.execute(select(Pharmacies.id, Pharmacies.name).where(Pharmacies.area_id.in_(area_ids or {-1}), active_filter(Pharmacies)))).all()
     fixed = dict((await db.execute(select(Customer_types.pharmacy_id, Customer_types.customer_type).where(
         Customer_types.pharmacy_id.in_([r[0] for r in rows] or [-1])))).all())
     return [(pid, name) for pid, name in rows if (fixed.get(pid) or type_from_name(name)) == "warehouse"]
@@ -405,7 +406,7 @@ async def badges(db: AsyncSession, rep: Representatives, month: str) -> List[dic
     # full coverage of tier-A accounts
     area_ids = {a for g in await _rep_area_groups(db, rep.id) for a in g["area_ids"]}
     now_cls = await pharmacy_auto(db, today_b(), credit)
-    mine = [pid for pid in (await db.execute(select(Pharmacies.id).where(Pharmacies.area_id.in_(area_ids or {-1})))).scalars().all()]
+    mine = [pid for pid in (await db.execute(select(Pharmacies.id).where(Pharmacies.area_id.in_(area_ids or {-1}), active_filter(Pharmacies)))).scalars().all()]
     a_accounts = {pid for pid in mine if now_cls.get(pid, {}).get("tier") == "A"}
     visited = set((await db.execute(select(Activity_logs.pharmacy_id).where(
         Activity_logs.user_id == rep.user_id, Activity_logs.type == "pharmacy_visit", Activity_logs.timestamp >= s,

@@ -30,6 +30,7 @@ from schemas.auth import UserResponse
 from services.access import require_admin, require_view_any
 from services.customer_names import clean_name, normalize_name
 from services.permission_check import require_permission, resolve_user_role
+from services.customer_status import active_filter
 
 logger = logging.getLogger(__name__)
 
@@ -116,7 +117,7 @@ def _check_place(areas, nodes, area_id: Optional[int], kind: str, parent_id: Opt
 async def get_tree(db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
     await require_view_any(db, current_user, ["areas", "rep_areas", "permissions", "customers"])
     areas, nodes, lists = await _load(db)
-    customers = dict((await db.execute(select(Pharmacies.area_id, func.count(Pharmacies.id)).where(Pharmacies.area_id.isnot(None)).group_by(Pharmacies.area_id))).all())
+    customers = dict((await db.execute(select(Pharmacies.area_id, func.count(Pharmacies.id)).where(Pharmacies.area_id.isnot(None), active_filter(Pharmacies)).group_by(Pharmacies.area_id))).all())
     reps = dict((await db.execute(select(Representative_areas.area_id, func.count(Representative_areas.id)).group_by(Representative_areas.area_id))).all())
 
     def effective(area_id: int):

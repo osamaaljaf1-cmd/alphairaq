@@ -39,6 +39,7 @@ from routers.order_deliveries import _account_name, _load_order, _order_visible,
 from schemas.auth import UserResponse
 from services.feature_permissions import require_feature
 from services.permission_check import require_permission, resolve_user_role
+from services.customer_status import require_active
 
 logger = logging.getLogger(__name__)
 
@@ -168,10 +169,14 @@ async def edit_order(
         if body.pharmacy_id is not None:
             if (await db.execute(select(Pharmacies.id).where(Pharmacies.id == body.pharmacy_id))).first() is None:
                 raise HTTPException(status_code=400, detail="الصيدلية غير موجودة")
+            if body.pharmacy_id != order.pharmacy_id:
+                await require_active(db, pharmacy_id=body.pharmacy_id, what="نقل طلب إليه")
             order.pharmacy_id = body.pharmacy_id
         if body.doctor_id is not None:
             if (await db.execute(select(Doctors.id).where(Doctors.id == body.doctor_id))).first() is None:
                 raise HTTPException(status_code=400, detail="الطبيب غير موجود")
+            if body.doctor_id != order.doctor_id:
+                await require_active(db, doctor_id=body.doctor_id, what="نقل طلب إليه")
             order.doctor_id = body.doctor_id
         if body.notes is not None:
             if len(body.notes) > MAX_NOTES:

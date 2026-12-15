@@ -110,12 +110,21 @@ async def lifespan(app: FastAPI):
     if os.environ.get("SCORECARD_JOB", "1") != "0" and db_manager.async_session_maker is not None:
         scorecard_task = asyncio.create_task(scorecard_loop(db_manager.async_session_maker))
 
+    # a deactivated doctor / pharmacy with a reactivation date comes back on that day (services/customer_status.py)
+    from services.customer_status import loop as customer_status_loop
+
+    customer_status_task = None
+    if db_manager.async_session_maker is not None:
+        customer_status_task = asyncio.create_task(customer_status_loop(db_manager.async_session_maker))
+
     logger.info("=== Application startup completed successfully ===")
     yield
     if report_task is not None:
         report_task.cancel()
     if scorecard_task is not None:
         scorecard_task.cancel()
+    if customer_status_task is not None:
+        customer_status_task.cancel()
     # MODULE_SHUTDOWN_START
     await close_database()
     # MODULE_SHUTDOWN_END

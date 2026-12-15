@@ -28,6 +28,7 @@ from models.orders import Orders
 from models.pharmacies import Pharmacies
 from services.coaching_brief import BAGHDAD, COUNTED_ORDER_STATUSES, _as_utc, _debt_day
 from services.customer_names import normalize_name
+from services.customer_status import active_filter
 
 WINDOW_DAYS = 90
 A_SHARE, B_SHARE = 0.2, 0.3
@@ -121,7 +122,7 @@ async def pharmacy_auto(db: AsyncSession, today: date, credit_days: int) -> Dict
     tier = {p: ("A" if i < a_cut else "B" if i < b_cut else "C") for i, p in enumerate(ranked)}
 
     out: Dict[int, dict] = {}
-    for (pid,) in (await db.execute(select(Pharmacies.id))).all():
+    for (pid,) in (await db.execute(select(Pharmacies.id).where(active_filter(Pharmacies)))).all():
         t = tier.get(pid, "C")
         bought_before = pid in first
         declining = earlier.get(pid, 0) > 0 and recent.get(pid, 0) < 0.5 * earlier[pid]

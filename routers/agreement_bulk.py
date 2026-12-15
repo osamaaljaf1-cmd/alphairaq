@@ -24,6 +24,7 @@ from models.pharmacies import Pharmacies
 from models.products import Products
 from schemas.auth import UserResponse
 from services.permission_check import require_permission
+from services.customer_status import require_active
 
 logger = logging.getLogger(__name__)
 
@@ -78,6 +79,9 @@ async def create_bulk(
     doctor = (await db.execute(select(Doctors).where(Doctors.id == data.doctor_id))).scalar_one_or_none()
     if doctor is None:
         raise HTTPException(status_code=400, detail="الطبيب غير موجود")
+    await require_active(db, doctor_id=data.doctor_id, what="اتفاقية جديدة")
+    for pid in pharmacy_ids:
+        await require_active(db, pharmacy_id=pid, what="اتفاقية جديدة")
     pharmacies = {p.id: p.name for p in (await db.execute(select(Pharmacies).where(Pharmacies.id.in_(pharmacy_ids)))).scalars().all()}
     products = {p.id: p.name for p in (await db.execute(select(Products).where(Products.id.in_(list(items))))).scalars().all()}
     if len(pharmacies) != len(pharmacy_ids):

@@ -1,5 +1,6 @@
 """Merge a duplicate pharmacy / doctor record into the one that stays."""
 import logging
+from datetime import datetime, timezone
 from typing import Dict, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -7,8 +8,9 @@ from pydantic import BaseModel
 from sqlalchemy import delete as sql_delete, func, or_, select, update as sql_update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from core.data_guard import soft_delete
+from core.data_guard import actor_label, soft_delete
 from core.database import get_db
+from services.customer_status import is_active
 from dependencies.auth import get_current_user
 from models.activity_logs import Activity_logs
 from models.agreements import Agreements
@@ -197,7 +199,14 @@ async def merge_doctors(
             if incoming is not None and not (isinstance(incoming, str) and not incoming.strip()):
                 setattr(keep, field, incoming)
 
-    await db.execute(sql_delete(Doctors).where(Doctors.id == remove.id))
+    # the duplicate stays (deactivated as a duplicate), its records now point at `keep`
+    if is_active(remove):
+        remove.is_active = False
+        remove.status = "inactive"
+        remove.deactivation_reason = "duplicate"
+        remove.deactivation_note = f"دُمج مع «{keep.name}» (#{keep.id})"
+        remove.deactivated_by = actor_label()
+        remove.deactivated_at = datetime.now(timezone.utc)
     await db.commit()
     logger.info(
         "Merged doctor %s (%s) into %s (%s) by user %s: %s",

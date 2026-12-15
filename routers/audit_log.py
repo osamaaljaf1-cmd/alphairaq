@@ -15,6 +15,7 @@ from dependencies.auth import get_current_user
 from models.audit_log import AuditLog
 from schemas.auth import UserResponse
 from services.access import require_view_any
+from services.customer_status import REASON_LABELS
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/v1/audit-log", tags=["audit_log"])
@@ -23,7 +24,8 @@ BAGHDAD = timezone(timedelta(hours=3))
 TABLE_LABELS = {
     "orders": "الطلبات",
     "order_items": "أصناف الطلبات",
-    "pharmacies": "الزبائن",
+    "pharmacies": "الصيدليات",
+    "doctors": "الأطباء",
     "debts": "فواتير الديون",
     "products": "الأصناف",
     "app_users": "المستخدمين",
@@ -38,6 +40,8 @@ ACTION_LABELS = {
     "delete": "حذف",
     "restore": "استرجاع",
     "cancel": "إلغاء",
+    "deactivate": "إلغاء تفعيل",
+    "reactivate": "إعادة تفعيل",
     "hard_delete": "حذف نهائي",
     "bulk_update": "تعديل جماعي",
     "bulk_delete": "حذف جماعي",
@@ -87,6 +91,7 @@ class AuditPage(BaseModel):
     actors: List[AuditActor]
     tables: dict
     actions: dict
+    reasons: dict = {}  # deactivation reason code -> Arabic (services/customer_status.py)
 
 
 @router.get("", response_model=AuditPage)
@@ -143,4 +148,5 @@ async def list_audit_log(
         actors=sorted((AuditActor(actor_id=a, actor_name=n) for a, n in actors), key=lambda a: a.actor_name or a.actor_id),
         tables=TABLE_LABELS,
         actions=ACTION_LABELS,
+        reasons=REASON_LABELS,
     )

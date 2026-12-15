@@ -28,6 +28,7 @@ from models.pharmacies import Pharmacies
 from models.products import Products
 from services.coaching_brief import BAGHDAD, COUNTED_ORDER_STATUSES, _as_utc
 from services.customer_classification import classify, overdue_by_pharmacy, pharmacy_auto
+from services.customer_status import active_filter
 
 SETTINGS_DEFAULTS = {
     "freq_A": 3.0, "freq_B": 2.0, "freq_C": 1.0,  # visits per month by tier
@@ -59,10 +60,10 @@ async def get_settings(db: AsyncSession) -> dict:
 
 
 async def territory_accounts(db: AsyncSession, area_ids: Iterable[int]) -> tuple[list, list]:
-    """(pharmacies, doctors) lying in these areas: [(id, name, area_id)]."""
+    """(pharmacies, doctors) lying in these areas: [(id, name, area_id)]; the inactive ones are out of the plans."""
     ids = list(area_ids) or [-1]
-    ph = (await db.execute(select(Pharmacies.id, Pharmacies.name, Pharmacies.area_id).where(Pharmacies.area_id.in_(ids)))).all()
-    dr = (await db.execute(select(Doctors.id, Doctors.name, Doctors.area_id).where(Doctors.area_id.in_(ids)))).all()
+    ph = (await db.execute(select(Pharmacies.id, Pharmacies.name, Pharmacies.area_id).where(Pharmacies.area_id.in_(ids), active_filter(Pharmacies)))).all()
+    dr = (await db.execute(select(Doctors.id, Doctors.name, Doctors.area_id).where(Doctors.area_id.in_(ids), active_filter(Doctors)))).all()
     return [tuple(r) for r in ph], [tuple(r) for r in dr]
 
 
