@@ -1,4 +1,5 @@
-"""How much was collected today and this month, per user (the dashboard's collection cards).
+"""How much was collected today and this month, per user (the dashboard's collection cards),
+and how much each one holds now: collected, not handed to accounting yet (any date).
 
 Collected = the money received on the payments recorded in the app (net received, after any
 discount and returns), cancelled payments left out. The day and the month are Iraq days, not UTC
@@ -63,7 +64,8 @@ async def collection_summary(
 
     def entry(uid: str, fallback_name: Optional[str] = None) -> dict:
         return users.setdefault(
-            uid, {"user_id": uid, "name": fallback_name, "today": 0.0, "month": 0.0, "today_count": 0, "month_count": 0}
+            uid, {"user_id": uid, "name": fallback_name, "today": 0.0, "month": 0.0, "today_count": 0, "month_count": 0,
+                  "held": 0.0, "held_count": 0}
         )
 
     for uid, customer, amount, created, rep_name in payments:
@@ -78,6 +80,23 @@ async def collection_summary(
         if _as_utc(created).astimezone(_LOCAL_TZ).date() == today:
             e["today"] += value
             e["today_count"] += 1
+
+    # what each one still holds: collected (any date) and not handed to accounting yet
+    held_rows = (
+        await db.execute(
+            select(Payments.user_id, Payments.customer_name, Payments.net_received, Payments.rep_name)
+            .where(or_(Payments.status.is_(None), Payments.status != "canceled"))
+            .where(or_(Payments.handed_over.is_(None), Payments.handed_over.is_(False)))
+        )
+    ).all()
+    for uid, customer, amount, rep_name in held_rows:
+        if not uid:
+            continue
+        if visible_names is not None and normalize_name(customer) not in visible_names:
+            continue
+        e = entry(uid, rep_name)
+        e["held"] += float(amount or 0)
+        e["held_count"] += 1
 
     # every representative in scope is listed, also the ones who collected nothing yet
     reps_query = select(Representatives.id, Representatives.user_id, Representatives.name).where(Representatives.role == "rep")
@@ -106,6 +125,7 @@ async def collection_summary(
             e["name"] = account_names.get(uid) or profile_names.get(uid) or e["name"] or uid
             e["today"] = round(e["today"], 2)
             e["month"] = round(e["month"], 2)
+            e["held"] = round(e["held"], 2)
 
     rows = sorted(users.values(), key=lambda e: (-e["month"], -e["today"], e["name"]))
     return {
@@ -115,5 +135,7 @@ async def collection_summary(
         "month_total": round(sum(e["month"] for e in rows), 2),
         "today_count": sum(e["today_count"] for e in rows),
         "month_count": sum(e["month_count"] for e in rows),
+        "held_total": round(sum(e["held"] for e in rows), 2),
+        "held_count": sum(e["held_count"] for e in rows),
         "users": rows,
     }
