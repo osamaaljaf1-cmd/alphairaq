@@ -6,6 +6,7 @@ from typing import Dict, Optional, Tuple
 
 from core.auth import AccessTokenError, decode_access_token
 from core.database import get_db
+from core.data_guard import set_actor  # also registers the soft-delete filter and the audit log
 from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from models.app_users import App_users
@@ -103,6 +104,7 @@ async def get_current_user(token: str = Depends(get_bearer_token), db: AsyncSess
             user_hash = hashlib.sha256(str(user_id).encode()).hexdigest()[:8] if user_id else "unknown"
             logger.debug("Failed to parse last_login for user hash: %s", user_hash)
 
+    set_actor(str(user_id), payload.get("name") or payload.get("email"))
     return UserResponse(
         id=user_id,
         email=payload.get("email", ""),

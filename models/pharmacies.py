@@ -1,5 +1,5 @@
 from core.database import Base
-from sqlalchemy import Column, Float, Integer, String
+from sqlalchemy import Column, DateTime, Float, Integer, String
 
 
 class Pharmacies(Base):
@@ -17,3 +17,6 @@ class Pharmacies(Base):
     representative_id = Column(Integer, nullable=True)
     status = Column(String, nullable=True)
     credit_limit = Column(Float, nullable=True)
+    # soft delete: a deleted record stays in the database, hidden from every query (core/data_guard.py)
+    deleted_at = Column(DateTime(timezone=True), nullable=True)
+    deleted_by = Column(String, nullable=True)

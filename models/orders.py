@@ -26,3 +26,10 @@ class Orders(Base):
     printed_by = Column(String, nullable=True)
     delivered_at = Column(DateTime(timezone=True), nullable=True)
     delivered_by = Column(String, nullable=True)
+    # soft delete: a deleted record stays in the database, hidden from every query (core/data_guard.py)
+    deleted_at = Column(DateTime(timezone=True), nullable=True)
+    deleted_by = Column(String, nullable=True)
+    # a printed / delivering / delivered order is never deleted: it is cancelled with a reason
+    canceled_at = Column(DateTime(timezone=True), nullable=True)
+    canceled_by = Column(String, nullable=True)
+    cancel_reason = Column(String, nullable=True)

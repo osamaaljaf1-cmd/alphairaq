@@ -206,8 +206,11 @@ class DatabaseManager:
 
             try:
                 logger.info("🔧 Starting table creation...")
+                from core.data_guard import ensure_columns  # here: it imports the models
+
                 async with self.engine.begin() as conn:
                     await conn.run_sync(Base.metadata.create_all)
+                    await conn.run_sync(ensure_columns)
                     self._initialized = True
                     logger.info("Tables initialized successfully")
                     logger.debug(f"[DB_OP] Create tables completed in {time.time() - start_time:.4f}s")

@@ -1,5 +1,5 @@
 from core.database import Base
-from sqlalchemy import Boolean, Column, Float, Integer, String
+from sqlalchemy import Boolean, Column, DateTime, Float, Integer, String
 
 
 class Products(Base):
@@ -14,3 +14,6 @@ class Products(Base):
     unit = Column(String, nullable=True)
     stock_quantity = Column(Integer, nullable=True)
     is_active = Column(Boolean, nullable=True, default=True, server_default='true')
+    # soft delete: a deleted record stays in the database, hidden from every query (core/data_guard.py)
+    deleted_at = Column(DateTime(timezone=True), nullable=True)
+    deleted_by = Column(String, nullable=True)
