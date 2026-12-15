@@ -342,6 +342,10 @@ async def delete_representativess_batch(
     db: AsyncSession = Depends(get_db),
 ):
     """Delete multiple representativess by their IDs (requires ownership)"""
+    raise HTTPException(
+        status_code=409,
+        detail="ما ينحذف المندوب حتى يبقى اسمه بطلباته وزياراته. أوقف حسابه من صفحة المستخدمين",
+    )
     logger.debug(f"Batch deleting {len(request.ids)} representativess")
 
     await _guard(db, current_user, "delete")
@@ -370,6 +374,10 @@ async def delete_representatives(
     db: AsyncSession = Depends(get_db),
 ):
     """Delete a single representatives by ID (requires ownership)"""
+    raise HTTPException(
+        status_code=409,
+        detail="ما ينحذف المندوب حتى يبقى اسمه بطلباته وزياراته. أوقف حسابه من صفحة المستخدمين",
+    )
     logger.debug(f"Deleting representatives with id: {id}")
 
     service = RepresentativesService(db)

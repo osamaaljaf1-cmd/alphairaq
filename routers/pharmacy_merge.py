@@ -7,6 +7,7 @@ from pydantic import BaseModel
 from sqlalchemy import delete as sql_delete, func, or_, select, update as sql_update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from core.data_guard import soft_delete
 from core.database import get_db
 from dependencies.auth import get_current_user
 from models.activity_logs import Activity_logs
@@ -115,7 +116,7 @@ async def merge_pharmacies(
             if incoming is not None and not (isinstance(incoming, str) and not incoming.strip()):
                 setattr(keep, field, incoming)
 
-    await db.execute(sql_delete(Pharmacies).where(Pharmacies.id == remove.id))
+    soft_delete(remove)  # the duplicate stays in the database (hidden), its records moved to `keep`
     await db.commit()
     logger.info(
         "Merged pharmacy %s (%s) into %s (%s) by user %s: %s",

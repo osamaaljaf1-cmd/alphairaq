@@ -1,13 +1,30 @@
 import logging
 from typing import Optional, Dict, Any, List
 
-from sqlalchemy import select, func, delete as sa_delete
+from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from core.data_guard import soft_delete
 from models.orders import Orders
 from models.order_items import Order_items
 
 logger = logging.getLogger(__name__)
+
+# from accounting's approval on an order is never deleted, only cancelled with a reason
+LOCKED_STATUSES = {"accounting_approved", "printed", "delivering", "delivered", "refused", "canceled"}
+STATUS_LABELS = {"accounting_approved": "جاهز للطباعة", "printed": "مطبوع", "delivering": "قيد التوصيل",
+                 "delivered": "تم التوصيل", "refused": "رفض الزبون الاستلام", "canceled": "ملغي"}
+
+
+class OrderLocked(Exception):
+    def __init__(self, order_id: int, status: str):
+        self.order_id, self.status = order_id, status
+        label = STATUS_LABELS.get(status, status)
+        if status == "canceled":
+            msg = f"الطلب #{order_id} ملغي، ويبقى بالسجل"
+        else:
+            msg = f"الطلب #{order_id} حالته «{label}»: ما ينحذف بعد الحسابات. ألغِه مع ذكر السبب"
+        super().__init__(msg)
 
 
 # ------------------ Service Layer ------------------
@@ -133,20 +150,22 @@ class OrdersService:
             raise
 
     async def delete(self, obj_id: int, user_id: Optional[str] = None) -> bool:
-        """Delete an order (and its line items, which have no DB-level
-        cascade — order_id is a plain column, not a real FK). Pass
-        user_id to restrict to the caller's own orders; pass None to allow
-        deleting any order (used for privileged roles, see the router)."""
+        """Soft-delete an order (its lines stay with it, hidden too). Pass user_id to restrict to
+        the caller's own orders; None allows any order (privileged roles, see the router). An
+        order past accounting (LOCKED_STATUSES) is never deleted: OrderLocked, cancel it instead."""
         try:
             obj = await self.get_by_id(obj_id, user_id=user_id)
             if not obj:
                 logger.warning(f"Orders {obj_id} not found for deletion")
                 return False
-            await self.db.execute(sa_delete(Order_items).where(Order_items.order_id == obj_id))
-            await self.db.delete(obj)
+            if obj.status in LOCKED_STATUSES:
+                raise OrderLocked(obj.id, obj.status)
+            soft_delete(obj)
             await self.db.commit()
-            logger.info(f"Deleted orders {obj_id} and its order_items")
+            logger.info(f"Soft-deleted orders {obj_id}")
             return True
+        except OrderLocked:
+            raise
         except Exception as e:
             await self.db.rollback()
             logger.error(f"Error deleting orders {obj_id}: {str(e)}")

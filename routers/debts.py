@@ -580,8 +580,11 @@ async def create_debt(
     same = normalized.in_([key, f"{key}.0"])
     if key.isdigit():
         same = or_(same, func.ltrim(normalized, "0").in_([key, f"{key}.0"]))
-    existing = (await db.execute(select(Debts.id).where(same))).first()
+    # a deleted invoice keeps its number (it stays in the database)
+    existing = (await db.execute(select(Debts.id, Debts.deleted_at).where(same).execution_options(include_deleted=True))).first()
     if existing:
+        if existing[1] is not None:
+            raise HTTPException(status_code=400, detail=f"رقم القائمة {data.invoice_number} موجود بقائمة محذوفة سابقاً")
         raise HTTPException(status_code=400, detail=f"رقم القائمة {data.invoice_number} موجود مسبقاً")
 
     payload = data.model_dump()
@@ -599,31 +602,14 @@ async def delete_debt(
     db: AsyncSession = Depends(get_db),
     current_user: UserResponse = Depends(get_current_user),
 ):
-    """Delete a debt record (requires can_delete permission on the debts page)"""
+    """Delete a debt record (requires can_delete on the debts page): kept in the database and hidden;
+    the Phenix sync brings it back if the program still has it open."""
     await require_permission(db, current_user, "debts", "delete")
     service = DebtsService(db)
     success = await service.delete(debt_id)
     if not success:
         raise HTTPException(status_code=404, detail="الدين غير موجود")
     return {"message": "تم حذف الدين بنجاح"}
-
-
-@router.delete("")
-async def delete_all_debts(
-    db: AsyncSession = Depends(get_db),
-    current_user: UserResponse = Depends(get_current_user),
-):
-    """Delete every debt record. Admin-only, one-off cleanup operation."""
-    await require_permission(db, current_user, "debts", "delete")
-    role = await resolve_user_role(db, current_user)
-    if role != "admin":
-        raise HTTPException(status_code=403, detail="هذا الإجراء مقصور على المسؤول")
-
-    from sqlalchemy import delete as sql_delete
-
-    result = await db.execute(sql_delete(Debts))
-    await db.commit()
-    return {"message": f"تم حذف جميع الديون بنجاح ({result.rowcount} سجل)"}
 
 
 # ---------- Excel Import ----------
@@ -680,7 +666,11 @@ async def import_excel(
     imported = 0
     skipped = 0
     errors: List[str] = []
-    seen_invoices = {_invoice_key(inv) for (inv,) in (await db.execute(select(Debts.invoice_number))).all()}
+    # deleted invoices too: their numbers stay taken
+    seen_invoices = {
+        _invoice_key(inv)
+        for (inv,) in (await db.execute(select(Debts.invoice_number).execution_options(include_deleted=True))).all()
+    }
     pharmacies = await pharmacy_index(db)
     rejected: List[RejectedRow] = []
 

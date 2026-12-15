@@ -106,15 +106,19 @@ class App_usersService:
             raise
 
     async def delete(self, obj_id: int) -> bool:
-        """Delete app_users"""
+        """A user is never erased: the account is deactivated (status inactive, it can't sign in);
+        its name stays on its orders, visits and payments."""
+        from dependencies.auth import forget_account_status
+
         try:
             obj = await self.get_by_id(obj_id)
             if not obj:
                 logger.warning(f"App_users {obj_id} not found for deletion")
                 return False
-            await self.db.delete(obj)
+            obj.status = "inactive"
             await self.db.commit()
-            logger.info(f"Deleted app_users {obj_id}")
+            forget_account_status(obj.user_id)
+            logger.info(f"Deactivated app_users {obj_id}")
             return True
         except Exception as e:
             await self.db.rollback()

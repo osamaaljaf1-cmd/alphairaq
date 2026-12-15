@@ -10,7 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.database import get_db
-from services.orders import OrdersService
+from services.orders import OrderLocked, OrdersService
 from dependencies.auth import get_current_user
 from schemas.auth import UserResponse
 from models.orders import Orders
@@ -435,24 +435,26 @@ async def delete_orderss_batch(
     current_user: UserResponse = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Delete multiple orderss by their IDs. Requires can_delete permission
-    on the orders page; reps are further restricted to their own orders
-    (see _owner_filter)."""
+    """Soft-delete several orders. Requires can_delete on the orders page; reps only their own
+    orders (see _owner_filter). Orders past accounting are skipped (listed in `locked`): they are
+    cancelled with a reason instead."""
     await require_permission(db, current_user, "orders", "delete")
-    logger.debug(f"Batch deleting {len(request.ids)} orderss")
-
     service = OrdersService(db)
     deleted_count = 0
+    locked: List[int] = []
     owner_filter = await _owner_filter(db, current_user)
 
     try:
         for item_id in request.ids:
-            success = await service.delete(item_id, user_id=owner_filter)
-            if success:
-                deleted_count += 1
-        
-        logger.info(f"Batch deleted {deleted_count} orderss successfully")
-        return {"message": f"Successfully deleted {deleted_count} orderss", "deleted_count": deleted_count}
+            try:
+                if await service.delete(item_id, user_id=owner_filter):
+                    deleted_count += 1
+            except OrderLocked:
+                locked.append(item_id)
+        message = f"تم حذف {deleted_count} طلب"
+        if locked:
+            message += f"، وما انحذف {len(locked)} لأنها بعد الحسابات (تُلغى مع سبب)"
+        return {"message": message, "deleted_count": deleted_count, "locked": locked}
     except Exception as e:
         await db.rollback()
         logger.error(f"Error in batch delete: {str(e)}", exc_info=True)
@@ -474,7 +476,10 @@ async def delete_orders(
     service = OrdersService(db)
     try:
         owner_filter = await _owner_filter(db, current_user)
-        success = await service.delete(id, user_id=owner_filter)
+        try:
+            success = await service.delete(id, user_id=owner_filter)
+        except OrderLocked as locked:
+            raise HTTPException(status_code=409, detail=str(locked))
         if not success:
             logger.warning(f"Orders with id {id} not found for deletion")
             raise HTTPException(status_code=404, detail="Orders not found")

@@ -4,6 +4,7 @@ from typing import Optional, Dict, Any, List
 from sqlalchemy import select, func, or_, false
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from core.data_guard import soft_delete
 from models.pharmacies import Pharmacies
 from services.area_scope import CustomerScope
 
@@ -119,7 +120,7 @@ class PharmaciesService:
             if not obj:
                 logger.warning(f"Pharmacies {obj_id} not found for deletion")
                 return False
-            await self.db.delete(obj)
+            soft_delete(obj)  # kept in the database, hidden everywhere (core/data_guard.py)
             await self.db.commit()
             logger.info(f"Deleted pharmacies {obj_id}")
             return True

@@ -341,7 +341,7 @@ async def local_delete_user(
     db: AsyncSession = Depends(get_db),
     current_user: UserResponse = Depends(get_current_user),
 ):
-    """Delete a user (local admin auth)"""
+    """\"Delete\" a user (local admin auth): deactivates the account, nothing is erased."""
     if not await verify_local_admin(db, current_user.id):
         raise HTTPException(status_code=403, detail="صلاحيات المسؤول مطلوبة")
 
@@ -355,21 +355,12 @@ async def local_delete_user(
         if user_record.user_id == data.admin_user_id:
             raise HTTPException(status_code=400, detail="لا يمكنك حذف حسابك الخاص")
 
-        # Delete representative record first
-        try:
-            rep_service = RepresentativesService(db)
-            rep = await rep_service.get_by_field("user_id", user_record.user_id)
-            if rep:
-                await rep_service.delete(rep.id)
-        except Exception as rep_err:
-            logger.warning(f"Failed to delete representative record: {rep_err}")
-
-        # Delete the user
+        # never erased: the account is deactivated, the representative profile stays (history keeps its name)
         await service.delete(user_id)
         forget_account_status(user_record.user_id)
 
-        logger.info(f"User {user_id} ({user_record.email}) deleted by admin {data.admin_user_id}")
-        return {"success": True, "message": "تم حذف المستخدم بنجاح"}
+        logger.info(f"User {user_id} ({user_record.email}) deactivated by admin {data.admin_user_id}")
+        return {"success": True, "message": "تم إيقاف المستخدم، وما يكدر يسجل دخول. اسمه يبقى بسجلاته"}
 
     except HTTPException:
         raise

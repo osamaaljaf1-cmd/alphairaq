@@ -65,6 +65,12 @@ def actor_label() -> str:
 
 
 # ---------- soft delete ----------
+def soft_delete(obj) -> None:
+    """Mark a record deleted (stamped with who and when); the caller commits."""
+    obj.deleted_at = datetime.now(timezone.utc)
+    obj.deleted_by = actor_label()
+
+
 def _not_deleted(cls):
     return cls.deleted_at.is_(None)
 

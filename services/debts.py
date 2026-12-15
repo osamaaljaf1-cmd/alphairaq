@@ -4,6 +4,7 @@ from typing import Any, Dict, List, Optional
 from sqlalchemy import select, func, false, or_
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from core.data_guard import soft_delete
 from models.debts import Debts
 from services.customer_names import name_sql, normalize_name
 
@@ -184,7 +185,7 @@ class DebtsService:
             obj = await self.get_by_id(obj_id)
             if not obj:
                 return False
-            await self.db.delete(obj)
+            soft_delete(obj)  # kept in the database, hidden everywhere (core/data_guard.py)
             await self.db.commit()
             return True
         except Exception as e:

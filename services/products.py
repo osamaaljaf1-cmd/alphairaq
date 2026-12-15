@@ -4,6 +4,7 @@ from typing import Optional, Dict, Any, List
 from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from core.data_guard import soft_delete
 from models.products import Products
 
 logger = logging.getLogger(__name__)
@@ -112,7 +113,7 @@ class ProductsService:
             if not obj:
                 logger.warning(f"Products {obj_id} not found for deletion")
                 return False
-            await self.db.delete(obj)
+            soft_delete(obj)  # kept in the database, hidden everywhere (core/data_guard.py)
             await self.db.commit()
             logger.info(f"Deleted products {obj_id}")
             return True

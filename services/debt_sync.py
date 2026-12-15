@@ -32,6 +32,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from models.debt_credits import CustomerCredits, DebtSyncCreditChanges
 from models.debt_sync import DebtSyncChanges, DebtSyncRuns
+from core.data_guard import soft_delete
 from models.debts import Debts
 from models.payment_details import PaymentDetails
 from models.payments import Payments
@@ -193,6 +194,13 @@ async def build_plan(db: AsyncSession, rows: List[dict], ignored_returns: int = 
     plan = Plan(ignored_returns=ignored_returns, credits_given=credits is not None)
     pending, recent = await pending_collections(db)
     existing = {invoice_key(d.invoice_number): d for d in (await db.execute(select(Debts))).scalars().all()}
+    # invoices deleted in the app (hidden from every query): one still open in the program comes back
+    deleted = {
+        invoice_key(d.invoice_number): d
+        for d in (
+            await db.execute(select(Debts).where(Debts.deleted_at.isnot(None)).execution_options(include_deleted=True))
+        ).scalars().all()
+    }
     index = await pharmacy_index(db)
     plan.open_before = sum(1 for d in existing.values() if d.remaining_amount > _EPS)
     plan.remaining_before = round(sum(d.remaining_amount for d in existing.values() if d.remaining_amount > _EPS), 2)
@@ -296,6 +304,26 @@ async def build_plan(db: AsyncSession, rows: List[dict], ignored_returns: int = 
                 plan.updates.append({"debt": debt, "to": to, "before": _snapshot(debt)})
             else:
                 plan.unchanged += 1
+            continue
+
+        gone = deleted.get(key)
+        if gone is not None:
+            if remaining <= _EPS:  # deleted here and settled there: stays deleted
+                plan.unchanged += 1
+                continue
+            if normalize_name(gone.customer_name) != normalize_name(name):
+                reject(i, row, f"القائمة محذوفة بالتطبيق ومسجّلة على زبون آخر («{gone.customer_name}») - لم تتغير")
+                add(plan.rejected_by, name, remaining)
+                continue
+            # deleted in the app, still open in the program (the reference): it comes back
+            add(plan.file_by, gone.customer_name, remaining)
+            to = {"amount": amount, "remaining_amount": remaining, "status": status_for(amount, remaining),
+                  "deleted_at": None, "deleted_by": None}
+            if date:
+                to["invoice_date"] = date
+            before = _snapshot(gone)
+            before.update({"deleted_at": gone.deleted_at.isoformat() if gone.deleted_at else None, "deleted_by": gone.deleted_by})
+            plan.updates.append({"debt": gone, "to": to, "before": before})
             continue
 
         if remaining <= _EPS:  # already settled and never was here: nothing to add
@@ -686,10 +714,18 @@ async def undo_run(db: AsyncSession, run_id: int) -> dict:
             debt = (await db.execute(select(Debts).where(Debts.id == c.debt_id))).scalar_one_or_none()
             if c.action == "insert":
                 if debt is not None:
-                    await db.delete(debt)
+                    soft_delete(debt)  # kept, hidden; a later sync brings it back if still open there
                     deleted += 1
-            elif debt is not None and c.before:
+            elif c.before:
+                if debt is None:  # deleted again since, or brought back by this run (deleted before it)
+                    debt = (
+                        await db.execute(select(Debts).where(Debts.id == c.debt_id).execution_options(include_deleted=True))
+                    ).scalar_one_or_none()
+                if debt is None:
+                    continue
                 for k, v in json.loads(c.before).items():
+                    if k == "deleted_at" and isinstance(v, str):
+                        v = datetime.fromisoformat(v)
                     setattr(debt, k, v)
                 restored += 1
         credit_changes = (await db.execute(select(DebtSyncCreditChanges).where(DebtSyncCreditChanges.run_id == run_id))).scalars().all()
