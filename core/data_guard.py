@@ -24,6 +24,7 @@ from typing import Optional, Tuple
 
 from sqlalchemy import event, insert, inspect as sa_inspect, select, text
 from sqlalchemy.orm import Session, with_loader_criteria
+from sqlalchemy.sql.selectable import Join
 
 from models.app_users import App_users
 from models.audit_log import AuditLog
@@ -39,6 +40,12 @@ from models.returns import Returns
 logger = logging.getLogger(__name__)
 
 SOFT_DELETE_MODELS = (Orders, Pharmacies, Debts, Products)
+# a deleted order / invoice is gone from everything (lists, totals, reports, joins)
+HIDDEN_EVERYWHERE = (Orders, Debts)
+# a deleted customer / product leaves the lists and pickers, but the orders, invoices and sales made
+# with it stay whole: hidden only when a query starts from it (its own list, count, get by id),
+# never inside a query that starts from orders / items / invoices and joins it
+HIDDEN_AS_SUBJECT = (Pharmacies, Products)
 AUDITED = {Orders, Order_items, Pharmacies, Debts, Products, App_users, Representatives, Payments, Returns}
 _HIDDEN = {"password_hash"}  # never copied into the log
 _MAX_TEXT = 300  # long values (images as text, long notes) are cut in the log
@@ -83,13 +90,33 @@ def _items_of_live_orders(cls):
     return ~cls.order_id.in_(select(_orders_t.c.id).where(_orders_t.c.deleted_at.isnot(None)))
 
 
+def _subject_table(stmt):
+    """The table a SELECT starts from (its first FROM, the left end of a join chain)."""
+    try:
+        froms = stmt.get_final_froms()
+    except Exception:
+        return None
+    if not froms:
+        return None
+    f = froms[0]
+    while isinstance(f, Join):
+        f = f.left
+    return f
+
+
 @event.listens_for(Session, "do_orm_execute")
 def _on_execute(state):
     if state.is_select:
         if state.is_column_load or state.is_relationship_load or state.execution_options.get("include_deleted", False):
             return
+        subject = _subject_table(state.statement)
         state.statement = state.statement.options(
-            *[with_loader_criteria(m, _not_deleted, include_aliases=True) for m in SOFT_DELETE_MODELS],
+            *[with_loader_criteria(m, _not_deleted, include_aliases=True) for m in HIDDEN_EVERYWHERE],
+            *[
+                with_loader_criteria(m, _not_deleted, include_aliases=True)
+                for m in HIDDEN_AS_SUBJECT
+                if subject is m.__table__
+            ],
             with_loader_criteria(Order_items, _items_of_live_orders, include_aliases=True),
         )
         return
