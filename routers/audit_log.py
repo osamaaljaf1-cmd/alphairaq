@@ -1,11 +1,11 @@
 """The change log (audit_log, written by core/data_guard.py): who changed what, before and after.
-Admin only."""
+Page "audit_log" of the permissions matrix: the admin sees it, any other role once given view."""
 import json
 import logging
 from datetime import date, datetime, timedelta, timezone
 from typing import List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -14,7 +14,7 @@ from core.database import get_db
 from dependencies.auth import get_current_user
 from models.audit_log import AuditLog
 from schemas.auth import UserResponse
-from services.permission_check import resolve_user_role
+from services.access import require_view_any
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/v1/audit-log", tags=["audit_log"])
@@ -44,10 +44,7 @@ ACTION_LABELS = {
 }
 
 
-async def _require_admin(db: AsyncSession, current_user: UserResponse) -> None:
-    role = await resolve_user_role(db, current_user)
-    if role is not None and role != "admin":  # None: a bootstrap account outside the role system
-        raise HTTPException(status_code=403, detail="سجل التغييرات للمدير فقط")
+PAGE = "audit_log"
 
 
 def _day_utc(d: date) -> datetime:
@@ -105,7 +102,7 @@ async def list_audit_log(
     db: AsyncSession = Depends(get_db),
     current_user: UserResponse = Depends(get_current_user),
 ):
-    await _require_admin(db, current_user)
+    await require_view_any(db, current_user, (PAGE,))
     where = []
     if actor_id:
         where.append(AuditLog.actor_id == actor_id)
