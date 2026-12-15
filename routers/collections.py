@@ -30,6 +30,7 @@ from core.database import get_db
 from dependencies.auth import get_current_user
 from models.activity_logs import Activity_logs
 from models.app_users import App_users
+from models.collection_appointment_dismissals import CollectionAppointmentDismissals
 from models.collection_appointments import CollectionAppointments
 from models.debts import Debts
 from models.payment_details import PaymentDetails
@@ -116,6 +117,7 @@ async def ensure_appointments_table(db: AsyncSession) -> None:
         return
     conn = await db.connection()
     await conn.run_sync(lambda c: CollectionAppointments.__table__.create(c, checkfirst=True))
+    await conn.run_sync(lambda c: CollectionAppointmentDismissals.__table__.create(c, checkfirst=True))
     await db.commit()
     _appointments_table_ready = True
 
@@ -133,7 +135,7 @@ def _invoice_list(raw: Optional[str]) -> List[str]:
 async def _resolve_appointments(db: AsyncSession, logs: List[Activity_logs]) -> List[dict]:
     """The open appointments among `logs` (every appointment of the customers in scope, any
     date): [{"log", "date", "invoices", "key", "number", "previous_dates", ...}], those of each
-    customer's latest visit that are still open."""
+    customer's latest visit that are still open and were not dismissed by the management."""
     if not logs:
         return []
     await ensure_appointments_table(db)
@@ -198,6 +200,15 @@ async def _resolve_appointments(db: AsyncSession, logs: List[Activity_logs]) -> 
         )
     ).scalars():
         taken.setdefault(row.log_id, []).append((row.collection_date, _invoice_list(row.invoices)))
+    # appointments the management took off the list (the visit and its date stay everywhere else)
+    dismissed = set(
+        (
+            await db.execute(
+                select(CollectionAppointmentDismissals.log_id, CollectionAppointmentDismissals.collection_date)
+                .where(CollectionAppointmentDismissals.log_id.in_(latest_ids))
+            )
+        ).all()
+    )
 
     resolved: List[dict] = []
     for group in groups.values():
@@ -229,6 +240,7 @@ async def _resolve_appointments(db: AsyncSession, logs: List[Activity_logs]) -> 
                 untied_payments -= 1  # this payment ends this (the nearest) untied appointment
             else:
                 open_appts.append((d, inv))
+        open_appts = [(d, inv) for d, inv in open_appts if (latest.id, d) not in dismissed]
         if not open_appts:
             continue
         # the chain: the visits since the customer last paid
