@@ -2,13 +2,14 @@ import json
 import logging
 from typing import List, Optional
 
-from datetime import datetime, date
+from datetime import datetime, date, timezone
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
 from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from core.data_guard import actor_label
 from core.database import get_db
 from services.orders import OrderLocked, OrdersService
 from dependencies.auth import get_current_user
@@ -17,7 +18,7 @@ from models.orders import Orders
 from services.access import require_view_any, visible_records, visible_user_ids
 from models.representatives import Representatives
 from services.feature_permissions import require_feature
-from services.permission_check import require_permission
+from services.permission_check import require_permission, resolve_user_role
 
 # Set up logging
 logger = logging.getLogger(__name__)
@@ -72,6 +73,8 @@ async def _authorize_order_update(db: AsyncSession, current_user: UserResponse, 
     any order to any status, and a rep could rewrite an order that was already approved."""
     new_status = update_dict.get("status")
     is_transition = bool(new_status) and new_status != current_status
+    if current_status == "canceled":
+        raise HTTPException(status_code=409, detail="الطلب ملغي، ما يتغيّر")
     if is_transition:
         if new_status == "rejected":
             feature = "orders_manager_approval" if current_status == "pending" else "orders_accounting_approval"
@@ -151,6 +154,9 @@ class OrdersResponse(BaseModel):
     printed_by: Optional[str] = None
     delivered_at: Optional[datetime] = None
     delivered_by: Optional[str] = None
+    canceled_at: Optional[datetime] = None
+    canceled_by: Optional[str] = None
+    cancel_reason: Optional[str] = None
 
     class Config:
         from_attributes = True
@@ -427,6 +433,50 @@ async def update_orders(
     except Exception as e:
         logger.error(f"Error updating orders {id}: {str(e)}", exc_info=True)
         raise HTTPException(status_code=500, detail="Internal server error")
+
+
+# an order is cancelled (never deleted once accounting has it) by these roles, with a reason
+_CANCEL_ROLES = {"admin", "accounting"}
+
+
+async def _can_cancel(db: AsyncSession, current_user: UserResponse) -> bool:
+    role = await resolve_user_role(db, current_user)
+    return role is None or role in _CANCEL_ROLES  # None: a bootstrap account outside the role system
+
+
+class CancelOrderRequest(BaseModel):
+    reason: str
+
+
+@router.post("/{id}/cancel", response_model=OrdersResponse)
+async def cancel_order(
+    id: int,
+    data: CancelOrderRequest,
+    current_user: UserResponse = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Cancel an order: status canceled with who, when and the (mandatory) reason. The order stays
+    in every list as «ملغي» and leaves the sales figures (they count printed/delivering/delivered)."""
+    if not await _can_cancel(db, current_user):
+        raise HTTPException(status_code=403, detail="إلغاء الطلب للمدير والحسابات فقط")
+    reason = (data.reason or "").strip()
+    if len(reason) < 3:
+        raise HTTPException(status_code=422, detail="اكتب سبب الإلغاء")
+    if len(reason) > 500:
+        raise HTTPException(status_code=422, detail="سبب الإلغاء طويل")
+    order = await OrdersService(db).get_by_id(id)
+    if not order:
+        raise HTTPException(status_code=404, detail="الطلب غير موجود")
+    if order.status == "canceled":
+        raise HTTPException(status_code=409, detail=f"الطلب #{id} ملغي من قبل")
+    order.status = "canceled"
+    order.canceled_at = datetime.now(timezone.utc)
+    order.canceled_by = actor_label()
+    order.cancel_reason = reason
+    await db.commit()
+    await db.refresh(order)
+    logger.info("Order %s canceled by %s: %s", id, current_user.id, reason)
+    return order
 
 
 @router.delete("/batch")

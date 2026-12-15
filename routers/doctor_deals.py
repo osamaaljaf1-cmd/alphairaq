@@ -35,7 +35,7 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/v1/doctor-deals", tags=["doctor_deals"])
 
 _LOCAL_TZ = timezone(timedelta(hours=3))
-_CANCELLED = ("rejected", "refused")
+_CANCELLED = ("rejected", "refused", "canceled")
 
 
 def _month_bounds(month: Optional[str]):
