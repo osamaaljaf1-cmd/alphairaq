@@ -248,59 +248,49 @@ async def _dv(db: AsyncSession, reps: List[Representatives], year: int, month: i
 
 
 async def _integrity(db: AsyncSession, reps: List[Representatives], year: int, month: int, settings: Dict[int, dict]) -> Dict[int, dict]:
-    """GPS match against the pharmacy's known location, shelf counts per visit, and the rep's
-    returns rate against the company's over the same month."""
+    """Reliable visits (services.visit_integrity: no out-of-range / no-location / burst / repeated-note
+    flag), shelf counts per visit, and the rep's returns rate against the company's over the same month
+    (a return belongs to the rep who entered it: services.metrics)."""
+    from services import metrics, visit_integrity
+
     start, end = month_bounds(year, month)
     users = {r.user_id: r.id for r in reps if r.user_id}
-    logs = (await db.execute(select(Activity_logs.id, Activity_logs.user_id, Activity_logs.pharmacy_id, Activity_logs.pharmacy_name,
-                                    Activity_logs.timestamp, Activity_logs.latitude, Activity_logs.longitude).where(
-        Activity_logs.type == "pharmacy_visit", Activity_logs.user_id.in_(list(users) or ["-"]),
-        Activity_logs.timestamp >= start, Activity_logs.timestamp < end))).all()
-    pids = {l.pharmacy_id for l in logs if l.pharmacy_id}
-    spots = {p: (lat, lng) for p, lat, lng in (await db.execute(select(
-        Customer_locations.pharmacy_id, Customer_locations.latitude, Customer_locations.longitude).where(
-        Customer_locations.pharmacy_id.in_(pids or {-1})))).all()}
+    visits = await visit_integrity.visit_flags(db, start, end, list(users))
     counted = {i for (i,) in (await db.execute(select(Shelf_counts.activity_log_id).where(
-        Shelf_counts.activity_log_id.in_([l.id for l in logs] or [-1])))).all()}
+        Shelf_counts.activity_log_id.in_([v["id"] for v in visits if v["kind"] == "pharmacy"] or [-1])))).all()}
     # returns: approved returns value / printed sales value, both within the month
-    prices = {i: float(p or 0) for i, p in (await db.execute(select(Products.id, Products.price))).all()}
     sold: Dict[int, float] = {}
     for rid, total in (await db.execute(select(Orders.representative_id, func.sum(Orders.total_amount)).where(
             Orders.status.in_(COUNTED_ORDER_STATUSES), _printed_day() >= start, _printed_day() < end).group_by(Orders.representative_id))).all():
         if rid is not None:
             sold[rid] = float(total or 0)
     returned: Dict[int, float] = {}
-    for rid, product, qty in (await db.execute(select(Returns.representative_id, Returns.product_id, Returns.quantity).where(
-            Returns.status == "approved", Returns.created_at >= start, Returns.created_at < end))).all():
+    for rid, _pid, _qty, value in await metrics.returns_rows(db, start, end):
         if rid is not None:
-            returned[rid] = returned.get(rid, 0.0) + prices.get(product, 0.0) * float(qty or 0)
+            returned[rid] = returned.get(rid, 0.0) + value
     total_sold = sum(sold.values())
     company_rate = round(sum(returned.values()) / total_sold * 100, 2) if total_sold else None
     out: Dict[int, dict] = {}
     for r in reps:
         s = settings[r.id]
-        mine = [l for l in logs if users.get(l.user_id) == r.id]
-        checked = matched = 0
+        mine = [v for v in visits if users.get(v["user_id"]) == r.id]
+        pharmacy_visits = [v for v in mine if v["kind"] == "pharmacy"]
+        matched = sum(1 for v in mine if not v["flags"])
+        flag_counts = {f: sum(1 for v in mine if f in v["flags"]) for f in visit_integrity.FLAG_LABELS}
         misses = []
-        for l in mine:
-            spot = spots.get(l.pharmacy_id)
-            if spot is None:
-                continue
-            checked += 1
-            dist = None if l.latitude is None or l.longitude is None else distance_m((l.latitude, l.longitude), spot)
-            if dist is not None and dist <= float(s["gps_radius_m"]):
-                matched += 1
-            elif len(misses) < 20:
-                day = cycle_plan.local_day(l.timestamp)
-                misses.append({"date": day.isoformat() if day else None, "pharmacy": l.pharmacy_name,
-                               "distance_m": None if dist is None else round(dist)})
-        with_count = sum(1 for l in mine if l.id in counted)
+        for v in reversed(mine):
+            if v["flags"] and len(misses) < 20:
+                day = cycle_plan.local_day(v["timestamp"])
+                misses.append({"date": day.isoformat() if day else None, "pharmacy": v["customer_name"],
+                               "distance_m": v["distance_m"], "flags": [visit_integrity.FLAG_LABELS[f] for f in v["flags"]]})
+        with_count = sum(1 for v in pharmacy_visits if v["id"] in counted)
         rate = round(returned.get(r.id, 0.0) / sold[r.id] * 100, 2) if sold.get(r.id) else None
         out[r.id] = {
-            "raw": {"gps": gps_score(matched, checked), "shelf": shelf_score(with_count, len(mine), float(s["shelf_target_pct"])),
+            "raw": {"gps": gps_score(matched, len(mine)), "shelf": shelf_score(with_count, len(pharmacy_visits), float(s["shelf_target_pct"])),
                     "returns": returns_score(rate, company_rate)},
-            "inputs": {"gps_total": checked, "gps_matched": matched, "gps_radius_m": float(s["gps_radius_m"]), "misses": misses,
-                       "shelf_visits": with_count, "visits": len(mine), "returns_rate": rate, "company_rate": company_rate},
+            "inputs": {"gps_total": len(mine), "gps_matched": matched, "gps_radius_m": float(s["gps_radius_m"]), "misses": misses,
+                       "flags": flag_counts, "shelf_visits": with_count, "visits": len(pharmacy_visits),
+                       "returns_rate": rate, "company_rate": company_rate},
         }
     return out
 

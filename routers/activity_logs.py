@@ -4,7 +4,7 @@ from typing import List, Optional
 
 from datetime import date, datetime, timezone
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Query
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Response
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -20,6 +20,30 @@ from services.customer_status import require_active
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/v1/entities/activity_logs", tags=["activity_logs"])
+
+
+def _require_location(lat: Optional[float], lng: Optional[float], accuracy: Optional[float]) -> None:
+    """A visit proves the rep was at the customer: it needs a GPS fix read when it was saved."""
+    from services.visit_integrity import MAX_ACCURACY_M
+
+    if lat is None or lng is None or not (-90 <= lat <= 90) or not (-180 <= lng <= 180) or (lat == 0 and lng == 0):
+        raise HTTPException(status_code=422, detail="الموقع إلزامي لتسجيل الزيارة: شغّل GPS واسمح للموقع وحاول مرة ثانية")
+    if accuracy is None:
+        raise HTTPException(status_code=422, detail="حدّث الصفحة: نسخة التطبيق قديمة وما ترسل دقة الموقع")
+    if accuracy > MAX_ACCURACY_M:
+        raise HTTPException(status_code=422, detail=f"دقة الموقع ضعيفة ({round(accuracy)} متر): اطلع لمكان مفتوح وحاول مرة ثانية")
+
+
+async def _check_visit(db: AsyncSession, log, accuracy: Optional[float], response: Response, propose: bool = False) -> None:
+    """Distance to the customer / location proposal; the result goes back in a header for the toast."""
+    from services.visit_integrity import record_visit
+
+    try:
+        check = await record_visit(db, log, accuracy, propose=propose)
+        response.headers["X-Visit-Check"] = json.dumps(check)
+    except Exception as e:  # the visit is saved; a failed check must not lose it
+        await db.rollback()
+        logger.error(f"visit check failed for log {log.id}: {e}", exc_info=True)
 
 
 # ---------- Pydantic Schemas ----------
@@ -131,6 +155,8 @@ class DoctorVisitRequest(BaseModel):
     rep_id: Optional[int] = None
     lat: Optional[float] = None
     lng: Optional[float] = None
+    accuracy: Optional[float] = None  # GPS accuracy (metres) of the fix read at the moment of saving
+    propose_location: bool = False  # the rep confirmed being at the customer: this fix may become its location
 
 
 # ---------- Pharmacy Visit Schema ----------
@@ -158,6 +184,8 @@ class PharmacyVisitRequest(BaseModel):
     rep_id: Optional[int] = None
     lat: Optional[float] = None
     lng: Optional[float] = None
+    accuracy: Optional[float] = None  # GPS accuracy (metres) of the fix read at the moment of saving
+    propose_location: bool = False  # the rep confirmed being at the customer: this fix may become its location
     collection_date: Optional[date] = None
     # a debt follow-up can take several appointments (different dates, each for some invoices);
     # collection_date is then the nearest of them
@@ -167,10 +195,31 @@ class PharmacyVisitRequest(BaseModel):
     order_date: Optional[date] = None
 
 
+def _no_visit_writes(log_type: Optional[str]) -> None:
+    from services.visit_integrity import VISIT_TYPES
+
+    if log_type in VISIT_TYPES:
+        raise HTTPException(status_code=403, detail="الزيارة تنسجل من فورمة الزيارة بس")
+
+
+async def _safe_updates(db: AsyncSession, log_id: int, updates: dict) -> dict:
+    """Nobody moves a log's time or GPS point afterwards, nor turns a log into a visit or back."""
+    from models.activity_logs import Activity_logs
+    from services.visit_integrity import VISIT_TYPES
+
+    updates = {k: v for k, v in updates.items() if k not in ("timestamp", "latitude", "longitude", "user_id")}
+    row = await db.get(Activity_logs, log_id)
+    if "type" in updates and ((row is not None and row.type in VISIT_TYPES) or updates["type"] in VISIT_TYPES):
+        if row is None or updates["type"] != row.type:
+            raise HTTPException(status_code=403, detail="ما ينفع تغيير نوع الزيارة")
+    return updates
+
+
 # ---------- Routes ----------
 @router.post("/doctor-visit", response_model=Activity_logsResponse, status_code=201)
 async def log_doctor_visit(
     data: DoctorVisitRequest,
+    response: Response,
     current_user: UserResponse = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -179,6 +228,7 @@ async def log_doctor_visit(
     await require_permission(db, current_user, "doctor_visits", "add")
     logger.debug(f"Logging doctor visit: doctor_id={data.doctor_id}, user={current_user.id}")
     await require_active(db, doctor_id=data.doctor_id, what="زيارة جديدة")
+    _require_location(data.lat, data.lng, data.accuracy)
 
     service = Activity_logsService(db)
     try:
@@ -203,6 +253,7 @@ async def log_doctor_visit(
         if not result:
             raise HTTPException(status_code=400, detail="Failed to log doctor visit")
 
+        await _check_visit(db, result, data.accuracy, response, data.propose_location)
         logger.info(f"Doctor visit logged successfully with id: {result.id}")
         return result
     except HTTPException:
@@ -215,6 +266,7 @@ async def log_doctor_visit(
 @router.post("/pharmacy-visit", response_model=Activity_logsResponse, status_code=201)
 async def log_pharmacy_visit(
     data: PharmacyVisitRequest,
+    response: Response,
     current_user: UserResponse = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -226,6 +278,7 @@ async def log_pharmacy_visit(
     # a closed pharmacy that still owes money is still followed up for its debt
     if (data.visit_type or "") != "debt_follow_up":
         await require_active(db, pharmacy_id=data.pharmacy_id, what="زيارة جديدة")
+    _require_location(data.lat, data.lng, data.accuracy)
     if data.shelf:
         from sqlalchemy import select as _select
         from models.products import Products
@@ -316,6 +369,7 @@ async def log_pharmacy_visit(
                 ))
             await db.commit()
 
+        await _check_visit(db, result, data.accuracy, response, data.propose_location)
         logger.info(f"Pharmacy visit logged successfully with id: {result.id}")
         return result
     except HTTPException:
@@ -437,12 +491,13 @@ async def create_activity_logs(
     current_user: UserResponse = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Create a new activity_logs"""
+    """Create a new activity_logs (a usage / activity entry; visits go through their own forms)"""
     logger.debug(f"Creating new activity_logs with data: {data}")
-    
+    _no_visit_writes(data.type)
+
     service = Activity_logsService(db)
     try:
-        result = await service.create(data.model_dump(), user_id=str(current_user.id))
+        result = await service.create({**data.model_dump(), "timestamp": datetime.utcnow()}, user_id=str(current_user.id))
         if not result:
             raise HTTPException(status_code=400, detail="Failed to create activity_logs")
         
@@ -470,7 +525,8 @@ async def create_activity_logss_batch(
     
     try:
         for item_data in request.items:
-            result = await service.create(item_data.model_dump(), user_id=str(current_user.id))
+            _no_visit_writes(item_data.type)
+            result = await service.create({**item_data.model_dump(), "timestamp": datetime.utcnow()}, user_id=str(current_user.id))
             if result:
                 results.append(result)
         
@@ -497,7 +553,7 @@ async def update_activity_logss_batch(
     try:
         for item in request.items:
             # Only include non-None values for partial updates
-            update_dict = {k: v for k, v in item.updates.model_dump().items() if v is not None}
+            update_dict = await _safe_updates(db, item.id, {k: v for k, v in item.updates.model_dump().items() if v is not None})
             result = await service.update(item.id, update_dict, user_id=str(current_user.id))
             if result:
                 results.append(result)
@@ -523,7 +579,7 @@ async def update_activity_logs(
     service = Activity_logsService(db)
     try:
         # Only include non-None values for partial updates
-        update_dict = {k: v for k, v in data.model_dump().items() if v is not None}
+        update_dict = await _safe_updates(db, id, {k: v for k, v in data.model_dump().items() if v is not None})
         result = await service.update(id, update_dict, user_id=str(current_user.id))
         if not result:
             logger.warning(f"Activity_logs with id {id} not found for update")
