@@ -243,7 +243,7 @@ async def _ensure_customer_visible(db: AsyncSession, current_user: UserResponse,
         raise HTTPException(status_code=403, detail="هذا الزبون خارج نطاق صلاحياتك")
 
 
-@router.get("/customer-summary/{customer_name}", response_model=CustomerDebtSummary)
+@router.get("/customer-summary/{customer_name:path}", response_model=CustomerDebtSummary)
 async def get_customer_debt_summary(
     customer_name: str,
     db: AsyncSession = Depends(get_db),
@@ -430,7 +430,7 @@ async def get_customers_without_debts(
     ]
 
 
-@router.get("/unpaid/{customer_name}", response_model=List[DebtResponse])
+@router.get("/unpaid/{customer_name:path}", response_model=List[DebtResponse])
 async def get_unpaid_debts(
     customer_name: str,
     db: AsyncSession = Depends(get_db),
