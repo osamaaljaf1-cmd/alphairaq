@@ -4,7 +4,7 @@ from datetime import date, datetime
 from typing import List, Optional
 
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Query
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Response
 from pydantic import BaseModel
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -18,6 +18,8 @@ from services.doctors import DoctorsService
 from services.area_scope import area_ids_by_name, get_customer_scope, link_area, require_area
 from services.permission_check import require_permission
 from services.customer_names import are_similar, clean_name, normalize_name, pharmacy_index
+from services import customer_link
+from core.data_guard import actor_label
 
 # Set up logging
 logger = logging.getLogger(__name__)
@@ -306,18 +308,26 @@ async def _checked_name(db: AsyncSession, name: str, own_id: Optional[int] = Non
     for pid, other in rows:
         if pid != own_id and other and are_similar(cleaned, other):
             raise HTTPException(status_code=400, detail=f"يوجد زبون بنفس الاسم أو مشابه جداً: «{clean_name(other)}»")
+    owner = await customer_link.alias_owner(db, cleaned)
+    if owner and owner[0] != own_id:
+        raise HTTPException(
+            status_code=400,
+            detail=f"«{cleaned}» اسم سابق للزبون «{clean_name(owner[1])}» — فينكس ممكن بعده يدز بيه، فما ينعطى لزبون ثاني",
+        )
     return cleaned
 
 
-async def _clean_name_on_update(db: AsyncSession, pharmacy_id: int, update_dict: dict) -> None:
+async def _clean_name_on_update(db: AsyncSession, pharmacy_id: int, update_dict: dict) -> Optional[dict]:
     """Clean the spacing of a name being saved. The similarity check only runs
     when the name really changes, so editing another field of a customer that
-    already has a look-alike is not blocked."""
+    already has a look-alike is not blocked. A changed name is carried to the
+    customer's debts, payments, credit notes and visit reports, and the old one
+    kept as a former name (services/customer_link.py): returns what moved."""
     if "area" in update_dict and not clean_name(update_dict["area"]):
         raise HTTPException(status_code=400, detail="المنطقة مطلوبة — اختر منطقة للزبون")
     await link_area(db, update_dict)
     if "name" not in update_dict:
-        return
+        return None
     current = (await db.execute(select(Pharmacies.name).where(Pharmacies.id == pharmacy_id))).scalar_one_or_none()
     cleaned = clean_name(update_dict["name"])
     if current is not None and normalize_name(cleaned) == normalize_name(current):
@@ -326,6 +336,12 @@ async def _clean_name_on_update(db: AsyncSession, pharmacy_id: int, update_dict:
         update_dict["name"] = cleaned  # only the spacing changed
     else:
         update_dict["name"] = await _checked_name(db, update_dict["name"], own_id=pharmacy_id)
+    if current is None or update_dict["name"] == current:
+        return None
+    return await customer_link.relink(
+        db, src_id=pharmacy_id, src_name=current, dst_id=pharmacy_id, dst_name=update_dict["name"],
+        reason="rename", actor=actor_label(),
+    )
 
 
 @router.post("", response_model=PharmaciesResponse, status_code=201)
@@ -452,6 +468,7 @@ async def update_pharmaciess_batch(
 async def update_pharmacies(
     id: int,
     data: PharmaciesUpdateData,
+    response: Response,
     current_user: UserResponse = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -464,8 +481,10 @@ async def update_pharmacies(
     try:
         # Only include non-None values for partial updates
         update_dict = {k: v for k, v in data.model_dump().items() if v is not None}
-        await _clean_name_on_update(db, id, update_dict)
+        moved = await _clean_name_on_update(db, id, update_dict)
         result = await service.update(id, update_dict)
+        if moved is not None:
+            response.headers["X-Rename-Result"] = json.dumps(moved)
         if not result:
             logger.warning(f"Pharmacies with id {id} not found for update")
             raise HTTPException(status_code=404, detail="Pharmacies not found")

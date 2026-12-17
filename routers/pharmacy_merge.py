@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from core.data_guard import actor_label, soft_delete
 from core.database import get_db
 from services.customer_status import is_active
+from services import customer_link
 from dependencies.auth import get_current_user
 from models.activity_logs import Activity_logs
 from models.agreements import Agreements
@@ -102,6 +103,12 @@ async def merge_pharmacies(
         sql_update(Activity_logs)
         .where(activity_match)
         .values(pharmacy_id=keep.id, pharmacy_name=keep.name)
+    )
+    # the duplicate's debts / payments / credit notes (by id, or by its name) follow it, and its name
+    # becomes a former name of the kept one (the Phenix sync may still send it)
+    await customer_link.relink(
+        db, src_id=remove.id, src_name=remove.name, dst_id=keep.id, dst_name=keep.name,
+        reason="merge", actor=actor_label(), match_old_name=True,
     )
     for _label, (model, col) in by_id.items():
         await db.execute(sql_update(model).where(col == remove.id).values({col.key: keep.id}))

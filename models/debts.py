@@ -9,6 +9,7 @@ class Debts(Base):
     id = Column(Integer, primary_key=True, index=True, autoincrement=True, nullable=False)
     user_id = Column(String, nullable=False)
     customer_name = Column(String, nullable=False)
+    pharmacy_id = Column(Integer, nullable=True, index=True)  # the customer (services/customer_link.py); the name stays for display
     invoice_number = Column(String, nullable=False, unique=True, index=True)
     amount = Column(Float, nullable=False)
     remaining_amount = Column(Float, nullable=False)

@@ -204,7 +204,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
-    expose_headers=["X-Visit-Check"],  # what the server measured for a saved visit (the rep's toast)
+    expose_headers=["X-Visit-Check", "X-Rename-Result"],  # a saved visit's check; what a customer rename moved
 )
 # MODULE_MIDDLEWARE_END
 

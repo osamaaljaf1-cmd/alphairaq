@@ -264,7 +264,7 @@ async def build_plan(db: AsyncSession, rows: List[dict], ignored_returns: int = 
 
         debt = existing.get(key)
         if debt is not None:
-            if normalize_name(debt.customer_name) != normalize_name(name):
+            if normalize_name(debt.customer_name) != normalize_name(index.registered(name) or name):  # a former name too
                 reject(i, row, f"القائمة مسجّلة على زبون آخر بالتطبيق («{debt.customer_name}») - لم تتغير")
                 add(plan.rejected_by, name, remaining)
                 continue
@@ -311,7 +311,7 @@ async def build_plan(db: AsyncSession, rows: List[dict], ignored_returns: int = 
             if remaining <= _EPS:  # deleted here and settled there: stays deleted
                 plan.unchanged += 1
                 continue
-            if normalize_name(gone.customer_name) != normalize_name(name):
+            if normalize_name(gone.customer_name) != normalize_name(index.registered(name) or name):
                 reject(i, row, f"القائمة محذوفة بالتطبيق ومسجّلة على زبون آخر («{gone.customer_name}») - لم تتغير")
                 add(plan.rejected_by, name, remaining)
                 continue

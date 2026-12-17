@@ -92,6 +92,12 @@ class PharmacyIndex:
         self._by_rest.setdefault(_split_type(raw)[1], []).append(registered)
         self._by_compact.setdefault(_compact(raw), []).append(registered)
 
+    def add_alias(self, alias: Optional[str], current: Optional[str]) -> None:
+        """A former name of a customer (services/customer_link.py) reads as its current name; a
+        customer that has this name now wins."""
+        if alias and current and clean_name(current):
+            self.exact.setdefault(normalize_name(alias), clean_name(current))
+
     def registered(self, name: Optional[str]) -> Optional[str]:
         """The registered spelling when the name matches a customer exactly
         (ignoring case and spacing), else None."""
@@ -112,4 +118,16 @@ async def pharmacy_names(db: AsyncSession) -> list[str]:
 
 
 async def pharmacy_index(db: AsyncSession) -> PharmacyIndex:
-    return PharmacyIndex(await pharmacy_names(db))
+    from models.pharmacy_name_aliases import PharmacyNameAliases  # here: models import this module's users
+    from services.customer_link import ensure_alias_table
+
+    index = PharmacyIndex(await pharmacy_names(db))
+    await db.run_sync(lambda s: ensure_alias_table(s.connection()))
+    rows = await db.execute(
+        select(PharmacyNameAliases.alias, Pharmacies.name)
+        .join(Pharmacies, Pharmacies.id == PharmacyNameAliases.pharmacy_id)
+        .where(Pharmacies.deleted_at.is_(None))
+    )
+    for alias, current in rows.all():
+        index.add_alias(alias, current)
+    return index
