@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from core.data_guard import actor_label, soft_delete
 from core.database import get_db
 from services.customer_status import is_active
-from services import customer_link
+from services import customer_link, customer_merge
 from dependencies.auth import get_current_user
 from models.activity_logs import Activity_logs
 from models.agreements import Agreements
@@ -96,8 +96,12 @@ async def merge_pharmacies(
             await db.execute(select(func.count()).select_from(model).where(func.lower(func.trim(col)) == remove_name))
         ).scalar_one()
 
+    kind = "doctor" if isinstance(keep, Doctors) else "pharmacy"
     if data.dry_run:
-        return {"dry_run": True, "keep": keep.name, "remove": remove.name, "moved": counts}
+        rest, kept = await customer_merge.move_the_rest(
+            db, kind=kind, src_id=remove.id, src_name=remove.name, dst_id=keep.id, dst_name=keep.name, dry_run=True
+        )
+        return {"dry_run": True, "keep": keep.name, "remove": remove.name, "moved": {**counts, **rest}, "kept": kept}
 
     await db.execute(
         sql_update(Activity_logs)
@@ -125,13 +129,19 @@ async def merge_pharmacies(
             if incoming is not None and not (isinstance(incoming, str) and not incoming.strip()):
                 setattr(keep, field, incoming)
 
+    # everything else that names the duplicate (deliveries, location, plan, coaching, shelf counts...)
+    rest, kept = await customer_merge.move_the_rest(
+        db, kind="pharmacy", src_id=remove.id, src_name=remove.name, dst_id=keep.id, dst_name=keep.name, dry_run=False
+    )
+    counts.update(rest)
+
     soft_delete(remove)  # the duplicate stays in the database (hidden), its records moved to `keep`
     await db.commit()
     logger.info(
         "Merged pharmacy %s (%s) into %s (%s) by user %s: %s",
         remove.id, remove.name, keep.id, keep.name, current_user.id, counts,
     )
-    return {"dry_run": False, "keep": keep.name, "remove": remove.name, "moved": counts}
+    return {"dry_run": False, "keep": keep.name, "remove": remove.name, "moved": counts, "kept": kept}
 
 
 @router.post("/merge-doctors")
@@ -184,8 +194,12 @@ async def merge_doctors(
             await db.execute(select(func.count()).select_from(model).where(func.lower(func.trim(col)) == remove_name))
         ).scalar_one()
 
+    kind = "doctor" if isinstance(keep, Doctors) else "pharmacy"
     if data.dry_run:
-        return {"dry_run": True, "keep": keep.name, "remove": remove.name, "moved": counts}
+        rest, kept = await customer_merge.move_the_rest(
+            db, kind=kind, src_id=remove.id, src_name=remove.name, dst_id=keep.id, dst_name=keep.name, dry_run=True
+        )
+        return {"dry_run": True, "keep": keep.name, "remove": remove.name, "moved": {**counts, **rest}, "kept": kept}
 
     await db.execute(
         sql_update(Activity_logs)
@@ -206,6 +220,11 @@ async def merge_doctors(
             if incoming is not None and not (isinstance(incoming, str) and not incoming.strip()):
                 setattr(keep, field, incoming)
 
+    rest, kept = await customer_merge.move_the_rest(
+        db, kind="doctor", src_id=remove.id, src_name=remove.name, dst_id=keep.id, dst_name=keep.name, dry_run=False
+    )
+    counts.update(rest)
+
     # the duplicate stays (deactivated as a duplicate), its records now point at `keep`
     if is_active(remove):
         remove.is_active = False
@@ -219,4 +238,4 @@ async def merge_doctors(
         "Merged doctor %s (%s) into %s (%s) by user %s: %s",
         remove.id, remove.name, keep.id, keep.name, current_user.id, counts,
     )
-    return {"dry_run": False, "keep": keep.name, "remove": remove.name, "moved": counts}
+    return {"dry_run": False, "keep": keep.name, "remove": remove.name, "moved": counts, "kept": kept}
