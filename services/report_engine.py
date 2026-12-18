@@ -29,10 +29,13 @@ DEFAULTS: Dict[str, float] = {
     "area_window_days": 90, "area_gap_ratio": 0.6, "area_min_pharmacies": 5, "area_growth_pct": 20,
     "credit_warn_pct": 80, "no_result_days": 3, "returns_window_days": 90, "returns_ratio": 2, "returns_min_value": 50000,
     "bonus_share": 0.8, "new_customer_days": 30,
+    # doctor-visit alerts (instruction 8)
+    "doctor_behind_after_day": 10, "doctor_integrity_days": 14, "doctor_integrity_pct": 70, "doctor_integrity_min_calls": 5,
 }
 PHARMACY_KINDS = ("reorder", "other_source", "order_promise", "postponing", "buying_not_paying", "credit_limit",
                   "bonus_only", "bonus_not_needed", "new_customer_lost")
-ALL_KINDS = PHARMACY_KINDS + ("doctor_gap", "area_gap", "area_growth", "returns_high", "visit_review")
+ALL_KINDS = PHARMACY_KINDS + ("doctor_gap", "area_gap", "area_growth", "returns_high", "visit_review",
+                                   "doctor_behind", "doctor_integrity")
 
 _ready = False
 
@@ -97,6 +100,10 @@ async def compute(db: AsyncSession, today: date, s: dict, pharmacy_ids: Optional
         out += await sig.buying_not_paying(db, base, today, s, await credit_days(db))
     if "visit_review" in kinds and pharmacy_ids is None:
         out += await sig.visit_review(db, today, s)
+    if "doctor_behind" in kinds and pharmacy_ids is None:
+        out += await sig.doctor_behind(db, today, s)
+    if "doctor_integrity" in kinds and pharmacy_ids is None:
+        out += await sig.doctor_integrity(db, today, s)
     if kinds & {"area_gap", "area_growth"} and pharmacy_ids is None:
         out += [d for d in await sig.area_signals(db, base, today, s) if d["kind"] in kinds]
     return out

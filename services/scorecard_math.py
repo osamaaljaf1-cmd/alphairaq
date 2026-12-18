@@ -34,6 +34,11 @@ DEFAULTS: dict = {
     "adv_skill_adherence": 80.0, "adv_skill_visits": 80.0, "adv_skill_target": 70.0, "adv_skill_dv": 60.0, "adv_skill_noresult": 60.0,
     "adv_will_history": 75.0, "adv_will_drop": 20.0,
     "adv_territory_a": 60.0,
+    # medical reps (instruction 8): their own pillars, from the doctor-visit KPIs (services/doctor_kpis.py)
+    "mw_field": 40.0, "mw_quality": 25.0, "mw_dv": 15.0, "mw_integrity": 20.0,
+    "msw_coverage": 40.0, "msw_frequency": 30.0, "msw_adherence": 30.0,
+    "msw_quality": 60.0, "msw_objectives": 40.0,
+    "msw_location": 60.0, "msw_ontime": 40.0,
 }
 ADVISOR_KEYS = tuple(k for k in DEFAULTS if k.startswith("adv_"))
 CASES = ("credit", "skill", "will", "territory")
@@ -47,9 +52,20 @@ PILLARS: dict[str, tuple[str, dict[str, Optional[str]]]] = {
 }
 PILLAR_LABELS = {"commercial": "المبيعات والتحصيل", "field": "الميدان والتغطية", "dv": "الدبل فيزيت", "integrity": "النزاهة والتدقيق"}
 
+# a medical rep's card: no sales, so no territory multiplier and no collection gate
+MEDICAL_PILLARS: dict[str, tuple[str, dict[str, Optional[str]]]] = {
+    "field": ("mw_field", {"coverage": "msw_coverage", "frequency": "msw_frequency", "adherence": "msw_adherence"}),
+    "quality": ("mw_quality", {"quality": "msw_quality", "objectives": "msw_objectives"}),
+    "dv": ("mw_dv", {"dv": None}),
+    "integrity": ("mw_integrity", {"location": "msw_location", "ontime": "msw_ontime"}),
+}
+MEDICAL_LABELS = {"field": "الميدان والتغطية", "quality": "جودة الزيارة", "dv": "الدبل فيزيت", "integrity": "النزاهة والتدقيق"}
+
 OVERRIDABLE = frozenset(
     {w for w, _ in PILLARS.values()}
     | {sw for _, subs in PILLARS.values() for sw in subs.values() if sw}
+    | {w for w, _ in MEDICAL_PILLARS.values()}
+    | {sw for _, subs in MEDICAL_PILLARS.values() for sw in subs.values() if sw}
     | {"gps_radius_m", "shelf_target_pct", "reach_tiers", "gate_threshold", "gate_cap"}
 )
 MULTIPLIED = ("target", "focus", "reach")
@@ -81,6 +97,12 @@ def validate(s: dict) -> list[str]:
         keys = [sw for sw in subs.values() if sw]
         if keys and abs(sum(float(s[k]) for k in keys) - 100) > 0.01:
             errors.append(f"مجموع الأوزان الداخلية لمحور {PILLAR_LABELS[name]} لازم يكون 100")
+    if abs(sum(float(s[w]) for w, _ in MEDICAL_PILLARS.values()) - 100) > 0.01:
+        errors.append("مجموع أوزان محاور المندوب العلمي لازم يكون 100")
+    for name, (_, subs) in MEDICAL_PILLARS.items():
+        keys = [sw for sw in subs.values() if sw]
+        if keys and abs(sum(float(s[k]) for k in keys) - 100) > 0.01:
+            errors.append(f"مجموع الأوزان الداخلية لمحور {MEDICAL_LABELS[name]} (المندوب العلمي) لازم يكون 100")
     for k in ("green_min", "yellow_min", "min_weight", "gate_threshold", "gate_cap", "shelf_target_pct", *ADVISOR_KEYS):
         if not 0 <= float(s[k]) <= 100:
             errors.append(f"القيمة {k} لازم تكون بين 0 و 100")
@@ -145,18 +167,22 @@ def status_of(total: Optional[float], weight_present: float, s: dict) -> str:
     return "red"
 
 
-def score_card(raw: dict[str, Optional[float]], mult: float, s: dict) -> dict:
+def score_card(raw: dict[str, Optional[float]], mult: float, s: dict, medical: bool = False) -> dict:
+    """``medical``: a medical rep's pillars (MEDICAL_PILLARS); no multiplier and no gate apply there."""
+    spec, labels = (MEDICAL_PILLARS, MEDICAL_LABELS) if medical else (PILLARS, PILLAR_LABELS)
+    if medical:
+        mult = 1.0
     scores: dict[str, Optional[float]] = {}
-    for _, subs in PILLARS.values():
+    for _, subs in spec.values():
         for key in subs:
             v = raw.get(key)
             if v is None:
                 scores[key] = None
                 continue
-            v = float(v) * (mult if key in MULTIPLIED else 1.0)
+            v = float(v) * (mult if key in MULTIPLIED and not medical else 1.0)
             scores[key] = max(0.0, min(100.0, v))
     collection = raw.get("collection")
-    gate = collection is not None and float(collection) < float(s["gate_threshold"])
+    gate = not medical and collection is not None and float(collection) < float(s["gate_threshold"])
     if gate:
         for key in GATED:
             if scores[key] is not None:
@@ -165,14 +191,14 @@ def score_card(raw: dict[str, Optional[float]], mult: float, s: dict) -> dict:
     pillars: dict[str, dict] = {}
     weight_present = 0.0
     weighted = 0.0
-    for name, (wkey, subs) in PILLARS.items():
+    for name, (wkey, subs) in spec.items():
         present = [(scores[k], float(s[sw]) if sw else 100.0) for k, sw in subs.items() if scores[k] is not None]
         sub_w = sum(w for _, w in present)
         if not present or sub_w <= 0:
-            pillars[name] = {"score": None, "weight": float(s[wkey]), "label": PILLAR_LABELS[name]}
+            pillars[name] = {"score": None, "weight": float(s[wkey]), "label": labels[name]}
             continue
         p = sum(v * w for v, w in present) / sub_w
-        pillars[name] = {"score": _r(p), "weight": float(s[wkey]), "label": PILLAR_LABELS[name]}
+        pillars[name] = {"score": _r(p), "weight": float(s[wkey]), "label": labels[name]}
         weight_present += float(s[wkey])
         weighted += p * float(s[wkey])
     total = _r(weighted / weight_present) if weight_present > 0 else None
@@ -261,6 +287,10 @@ def pip_result(numbers: dict, goals: dict) -> Optional[str]:
     their goals, 'failed' when they are present and do not; None (no suggestion, «بيانات غير كافية»)
     when either is missing or the live month is insufficient/excluded. Thin data never suggests failure."""
     total, target = numbers.get("total"), numbers.get("target")
+    if numbers.get("kind") == "medical":  # no sales target: the total alone decides
+        if total is None or numbers.get("status") in NEVER_COUNT:
+            return None
+        return "passed" if float(total) >= float(goals["min_total"]) else "failed"
     if total is None or target is None or numbers.get("status") in NEVER_COUNT:
         return None
     return "passed" if float(total) >= float(goals["min_total"]) and float(target) >= float(goals["min_target"]) else "failed"

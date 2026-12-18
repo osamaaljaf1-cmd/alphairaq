@@ -697,3 +697,83 @@ async def visit_review(db: AsyncSession, today: date, s: dict) -> List[dict]:
              "under_10_min": counts.get("under_10_min", 0), "late": counts.get("late", 0), "weak_gps": counts.get("weak_gps", 0)},
             rep_id=rep_id))
     return out
+
+
+async def doctor_behind(db: AsyncSession, today: date, s: dict) -> List[dict]:
+    """One alert per medical rep (instruction 8): his A/B doctors behind the visits their class asks
+    for, by the share of the month gone (services/doctor_kpis). Only after day ``doctor_behind_after_day``;
+    before it, or once every A/B doctor is on track, the alert closes by itself."""
+    from services import doctor_kpis
+
+    if today.day <= int(s.get("doctor_behind_after_day", 10)):
+        return []
+    reps = await doctor_kpis.medical_reps(db)
+    if not reps:
+        return []
+    k = await doctor_kpis.compute(db, reps, today.year, today.month, today)
+    out = []
+    for row in k["reps"]:
+        parts, behind = [], 0
+        for t in ("A", "B"):
+            b = row["by_tier"][t]
+            late = b["doctors"] - b["met"]
+            if late > 0:
+                behind += late
+                parts.append(f"{late} من {b['doctors']} فئة {t}")
+        if not behind:
+            continue
+        out.append(draft(
+            "doctor_behind", "warning", "rep", row["rep_id"], str(row["rep_id"]),
+            f"{row['rep_name'] or 'مندوب'}: {behind} طبيب A/B متأخرين على زياراتهم هذا الشهر ({'، '.join(parts)})",
+            "حط الأطباء المتأخرين بخطة الأيام الجاية، وابدأ بفئة A",
+            {"behind": behind, "month": k["month"], "expected_pct": k["expected_pct"],
+             "by_tier": {t: row["by_tier"][t] for t in ("A", "B")}},
+            rep_id=row["rep_id"]))
+    return out
+
+
+async def doctor_integrity(db: AsyncSession, today: date, s: dict) -> List[dict]:
+    """One alert per medical rep (instruction 8): over the last ``doctor_integrity_days`` days, with at
+    least ``doctor_integrity_min_calls`` submitted calls, the share within the clinic radius or the share
+    sent the same day is below ``doctor_integrity_pct``."""
+    from models.doctor_calls import DoctorCalls
+    from services import doctor_kpis
+    from services.doctor_calls import get_settings as call_settings
+
+    days = int(s.get("doctor_integrity_days", 14))
+    goal = float(s.get("doctor_integrity_pct", 70))
+    least = int(s.get("doctor_integrity_min_calls", 5))
+    since = today - timedelta(days=days - 1)
+    reps = {r.id: r.name for r in await doctor_kpis.medical_reps(db)}
+    if not reps:
+        return []
+    radius = float((await call_settings(db))["call_radius_m"])
+    rows = (await db.execute(select(DoctorCalls.rep_id, DoctorCalls.distance_to_doctor_m, DoctorCalls.is_late).where(
+        DoctorCalls.rep_id.in_(list(reps)), DoctorCalls.status == "submitted",
+        DoctorCalls.planned_date >= since, DoctorCalls.planned_date <= today))).all()
+    per: Dict[int, list] = {}
+    for rid, dist, late in rows:
+        per.setdefault(rid, []).append((dist, late))
+    out = []
+    for rid, calls in per.items():
+        n = len(calls)
+        if n < least:
+            continue
+        within = sum(1 for d, _ in calls if d is not None and d <= radius)
+        on_time = sum(1 for _, late in calls if not late)
+        loc_pct, time_pct = round(within / n * 100, 1), round(on_time / n * 100, 1)
+        parts = []
+        if loc_pct < goal:
+            parts.append(f"ضمن {int(radius)} متر {loc_pct:g}%")
+        if time_pct < goal:
+            parts.append(f"مرسلة نفس اليوم {time_pct:g}%")
+        if not parts:
+            continue
+        out.append(draft(
+            "doctor_integrity", "warning", "rep", rid, str(rid),
+            f"{reps.get(rid) or 'مندوب'}: موثوقية زيارات الأطباء ضعيفة بآخر {days} يوم ({'، '.join(parts)} من {n} زيارة)",
+            "راجع زياراته بتحقق الزيارات، واتفق وياه يسوي Check In بالعيادة ويرسل نفس اليوم",
+            {"calls": n, "since": since.isoformat(), "within": within, "location_pct": loc_pct,
+             "on_time": on_time, "on_time_pct": time_pct, "goal_pct": goal, "radius_m": radius},
+            rep_id=rid))
+    return out

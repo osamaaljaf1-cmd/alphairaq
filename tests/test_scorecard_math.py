@@ -184,3 +184,55 @@ def test_pip_result_thin_data_gives_no_suggestion():
     assert pip_result({"total": 40, "target": 10, "status": "insufficient"}, g) is None
     assert pip_result({"total": 40, "target": 10, "status": "excluded"}, g) is None
     assert pip_result({"total": 40, "target": 10, "status": "red"}, g) == "failed"
+
+
+# ---------------------------------------------------------------- medical reps (instruction 8)
+from services.scorecard_math import MEDICAL_PILLARS  # noqa: E402
+from services.doctor_kpis import needed_visits, rate, working_days  # noqa: E402
+
+
+def test_medical_card_weights_and_no_gate():
+    s = dict(D)
+    raw = {"coverage": 80.0, "frequency": 60.0, "adherence": 100.0, "quality": 50.0, "objectives": 100.0,
+           "dv": 70.0, "location": 100.0, "ontime": 50.0, "collection": 10.0}
+    c = score_card(raw, 1.5, s, medical=True)
+    assert set(c["pillars"]) == set(MEDICAL_PILLARS)
+    assert c["pillars"]["field"]["score"] == 80.0  # 80*.4 + 60*.3 + 100*.3, no multiplier
+    assert c["pillars"]["quality"]["score"] == 70.0  # 50*.6 + 100*.4
+    assert c["pillars"]["integrity"]["score"] == 80.0  # 100*.6 + 50*.4
+    assert c["gate_applied"] is False
+    assert c["total"] == 76.0  # (80*40 + 70*25 + 70*15 + 80*20) / 100
+    assert c["status"] == "yellow"
+
+
+def test_medical_card_thin_data_is_insufficient_never_red():
+    c = score_card({"coverage": 0.0, "frequency": 0.0, "adherence": 0.0}, 1.0, dict(D), medical=True)
+    assert c["weight_present"] == 40.0
+    assert c["status"] == "insufficient"
+
+
+def test_medical_weights_validated():
+    s = dict(D)
+    assert validate(s) == []
+    s["mw_quality"] = 30.0
+    assert any("المندوب العلمي" in e for e in validate(s))
+    s = dict(D, msw_location=50.0)
+    assert any("المندوب العلمي" in e for e in validate(s))
+
+
+def test_medical_pip_result_uses_total_only():
+    goals = {"min_total": 65, "min_target": 60}
+    assert pip_result({"kind": "medical", "total": 70, "target": None, "status": "yellow"}, goals) == "passed"
+    assert pip_result({"kind": "medical", "total": 50, "target": None, "status": "red"}, goals) == "failed"
+    assert pip_result({"kind": "medical", "total": 50, "status": "insufficient"}, goals) is None
+    assert pip_result({"total": 70, "target": None, "status": "yellow"}, goals) is None  # a sales rep still needs the target
+
+
+def test_needed_visits_and_working_days():
+    assert needed_visits(3, 1.0) == 3
+    assert needed_visits(3, 0.5) == 2
+    assert needed_visits(1, 0.1) == 1
+    assert needed_visits(2, 0.0) == 1
+    assert working_days(date(2026, 12, 1), date(2026, 12, 7)) == 6  # one Friday (4 Dec)
+    assert rate(1, 3) == {"num": 1, "den": 3, "pct": 33.3}
+    assert rate(0, 0)["pct"] is None

@@ -212,7 +212,7 @@ async def pip_out(db: AsyncSession, pip: RepPips) -> dict:
 
 async def live_numbers(db: AsyncSession, rep_id: int, today: date) -> dict:
     live = (await sc.compute_month(db, today.year, today.month, [rep_id], today)).get(rep_id) or {}
-    return {"total": live.get("total"), "status": live.get("status"),
+    return {"total": live.get("total"), "status": live.get("status"), "kind": live.get("kind"),
             "target": ((live.get("subs") or {}).get("target") or {}).get("raw")}
 
 

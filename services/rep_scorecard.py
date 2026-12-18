@@ -25,7 +25,7 @@ from models.shelf import Shelf_counts
 from models.rep_scorecard import AreaDifficulty, RepScorecardOverrides, RepScorecards, RepScorecardSettingLog, RepScorecardSettings
 from models.representative_areas import Representative_areas
 from models.representatives import Representatives
-from services import cycle_plan, report_engine
+from services import cycle_plan, doctor_kpis, report_engine
 from services.coaching_brief import COUNTED_ORDER_STATUSES, month_bounds
 from services.coaching_insights import DONE_STATUSES, _printed_day, expected_pct, month_achievement, today_baghdad
 from services.customer_classification import classify, pharmacy_auto
@@ -105,6 +105,7 @@ async def area_levels(db: AsyncSession, area_ids: Optional[Iterable[int]] = None
 SALES_ROLES = ("rep", "sales")
 SCORED_ROLES = SALES_ROLES + ("scientific",)
 SUBS = ("target", "focus", "collection", "reach", "frequency", "adherence", "dv", "gps", "shelf", "returns")
+MEDICAL_SUBS = ("coverage", "frequency", "adherence", "quality", "objectives", "dv", "location", "ontime")
 PRO_RATA = ("target", "focus", "reach", "frequency")  # volumes that build up over the month
 LIVE_WARNING_AFTER_DAY = 7  # the open month's reds reach the warning list after its first week
 
@@ -305,6 +306,8 @@ async def compute_month(db: AsyncSession, year: int, month: int, rep_ids: Option
     field = await _field(db, sales, year, month, today, settings)
     dv = await _dv(db, sales, year, month, today)
     integrity = await _integrity(db, sales, year, month, settings)
+    medical = [r for r in reps if r.role in doctor_kpis.MEDICAL_ROLES]
+    med = await _medical(db, medical, year, month, today)
     # the open month is judged against what the calendar expects by today (as the target page does):
     # on day 2 a rep cannot have sold a month's target or visited every account
     share = expected_pct(year, month, today) / 100
@@ -312,6 +315,10 @@ async def compute_month(db: AsyncSession, year: int, month: int, rep_ids: Option
     for r in reps:
         base = {"representative_id": r.id, "rep_name": r.name, "role": r.role, "month": month_key(year, month),
                 "overridden": bool(overrides.get(r.id)), "live": True}
+        if r.id in med:
+            card = score_card(med[r.id]["raw"], 1.0, settings[r.id], medical=True)
+            out[r.id] = {**base, **card, "kind": "medical", "multiplier": 1.0, "inputs": med[r.id]["inputs"]}
+            continue
         if r.role not in SALES_ROLES:
             out[r.id] = {**base, "status": "excluded", "total": None, "pillars": {}, "subs": {}, "inputs": {},
                          "multiplier": 1.0, "gate_applied": False, "weight_present": 0.0}
@@ -328,9 +335,36 @@ async def compute_month(db: AsyncSession, year: int, month: int, rep_ids: Option
         commercial[r.id]["inputs"]["expected_pct"] = round(share * 100, 1)
         mult = field[r.id]["multiplier"]
         card = score_card(raw, mult, settings[r.id])
-        out[r.id] = {**base, **card, "multiplier": mult,
+        out[r.id] = {**base, **card, "kind": "sales", "multiplier": mult,
                      "inputs": {"commercial": commercial[r.id]["inputs"], "field": field[r.id]["inputs"],
                                 "dv": dv[r.id]["inputs"], "integrity": integrity[r.id]["inputs"]}}
+    return out
+
+
+async def _medical(db: AsyncSession, reps: List[Representatives], year: int, month: int, today: date) -> Dict[int, dict]:
+    """Per medical rep: the raw sub-scores of his card, from the doctor-visit KPIs (instruction 8).
+    Coverage builds up over the month, so the open month judges it against the calendar share (as the
+    sales reach); frequency is already scaled inside services/doctor_kpis. No plan -> adherence 0, as
+    for the sales reps."""
+    if not reps:
+        return {}
+    k = await doctor_kpis.compute(db, reps, year, month, today)
+    dv = await _dv(db, reps, year, month, today)
+    share = expected_pct(year, month, today) / 100
+    out: Dict[int, dict] = {}
+    for row in k["reps"]:
+        rid = row["rep_id"]
+        cov = row["coverage"]["pct"]
+        if cov is not None and share < 1:
+            cov = cov / share if share > 0 else None
+        out[rid] = {
+            "raw": {"coverage": cov, "frequency": row["frequency"]["pct"],
+                    "adherence": row["adherence"]["pct"] if row["adherence"]["den"] else 0.0,
+                    "quality": row["quality"]["pct"], "objectives": row["objectives"]["pct"],
+                    "dv": dv[rid]["raw"]["dv"], "location": row["location"]["pct"], "ontime": row["on_time"]["pct"]},
+            "inputs": {"medical": {**row, "expected_pct": round(share * 100, 1), "radius_m": k["radius_m"]},
+                       "dv": dv[rid]["inputs"]},
+        }
     return out
 
 

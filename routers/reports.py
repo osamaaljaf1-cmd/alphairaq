@@ -385,6 +385,34 @@ async def summary(month: Optional[str] = None, rep_id: Optional[int] = None, are
             "collected": sum(r["collected"] for r in reps), "critical_alerts": len(crit), "open_alerts": len(open_alerts)}
 
 
+# ---------------------------------------------------------------- doctor-visit KPIs (instruction 8)
+
+@router.get("/doctor-kpis")
+async def doctor_kpis_report(month: Optional[str] = None, rep_id: Optional[int] = None, area_id: Optional[int] = None,
+                             db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
+    """The medical reps' doctor-visit KPIs for the month (services/doctor_kpis.py), within the caller's
+    scope and the page's rep / area filter: per rep, the total, objections and presentation."""
+    from services import doctor_kpis
+
+    scope = await _viewer(db, current_user)
+    y, m = _month(month)
+    reps = [r for r in await _reps_in_scope(db, scope, current_user) if r.role in doctor_kpis.MEDICAL_ROLES]
+    me = (await db.execute(select(Representatives).where(Representatives.user_id == str(current_user.id)))).scalars().first()
+    if me is not None and me.role in doctor_kpis.MEDICAL_ROLES:  # a medical rep compares himself only with his own numbers
+        reps = [r for r in reps if r.id == me.id]
+    if rep_id:
+        reps = [r for r in reps if r.id == rep_id]
+    if area_id:
+        if not scope.unrestricted and area_id not in (scope.area_ids or set()):
+            reps = []
+        else:
+            from services.area_scope import expand_area_ids
+
+            wanted = await expand_area_ids(db, {area_id})
+            reps = [r for r in reps if (await _areas_for_reps(db, [r.id]) or set()) & wanted]
+    return await doctor_kpis.compute(db, reps, y, m, engine.today_baghdad(), area_id)
+
+
 # ---------------------------------------------------------------- returns ranking
 
 @router.get("/returns")
