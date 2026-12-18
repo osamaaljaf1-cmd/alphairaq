@@ -653,3 +653,47 @@ async def new_customer_lost(db: AsyncSession, base: Snapshot, today: date, s: di
                          {"first_order": d.isoformat(), "days_since": (today - d).days},
                          area_id=ph["area_id"], rep_id=ph["rep_id"]))
     return out
+
+
+# ---------------------------------------------------------------- doctor visits that need a manager's look
+
+REVIEW_FLAG_WORDS = {"outside_radius": "بعيدة عن العيادة", "under_10_min": "بفرق أقل من {g} دقايق",
+                     "late": "إرسال متأخر", "weak_gps": "GPS ضعيف"}
+
+
+async def visit_review(db: AsyncSession, today: date, s: dict) -> List[dict]:
+    """One alert per medical rep: his submitted doctor calls of the last 7 days that carry a review
+    flag (services/doctor_calls.py compute_flags). It closes by itself once none is left in the window."""
+    from models.doctor_calls import DoctorCalls
+    from models.representatives import Representatives
+    from services.doctor_calls import get_settings as call_settings
+
+    window = int(s.get("review_window_days", 7))
+    since = today - timedelta(days=window - 1)
+    rows = (await db.execute(select(DoctorCalls.rep_id, DoctorCalls.flags).where(
+        DoctorCalls.status == "submitted", DoctorCalls.planned_date >= since,
+        DoctorCalls.flags.isnot(None), DoctorCalls.flags != ""))).all()
+    if not rows:
+        return []
+    gap = int((await call_settings(db))["call_min_gap_min"])
+    per_rep: Dict[int, Dict[str, int]] = {}
+    totals: Dict[int, int] = {}
+    for rep_id, flags in rows:
+        totals[rep_id] = totals.get(rep_id, 0) + 1
+        counts = per_rep.setdefault(rep_id, {})
+        for f in flags.split(","):
+            if f:
+                counts[f] = counts.get(f, 0) + 1
+    names = dict((await db.execute(select(Representatives.id, Representatives.name).where(Representatives.id.in_(list(totals))))).all())
+    out = []
+    for rep_id, n in totals.items():
+        counts = per_rep[rep_id]
+        parts = [f"{c} {REVIEW_FLAG_WORDS.get(f, f).format(g=gap)}" for f, c in sorted(counts.items(), key=lambda x: -x[1])]
+        out.append(draft(
+            "visit_review", "warning", "rep", rep_id, str(rep_id),
+            f"{names.get(rep_id) or 'مندوب'}: {n} زيارة طبيب تحتاج مراجعة بآخر {window} أيام ({'، '.join(parts)})",
+            "افتح الزيارات وشوف التقرير، وإذا بيها غلط افتحها (Unlock) بسبب",
+            {"flagged_visits": n, "since": since.isoformat(), "outside_radius": counts.get("outside_radius", 0),
+             "under_10_min": counts.get("under_10_min", 0), "late": counts.get("late", 0), "weak_gps": counts.get("weak_gps", 0)},
+            rep_id=rep_id))
+    return out

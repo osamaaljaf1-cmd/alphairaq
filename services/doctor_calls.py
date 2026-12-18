@@ -224,6 +224,19 @@ async def hide_mirror(db: AsyncSession, call: DoctorCalls) -> None:
             log.type = "doctor_visit_cancelled"
 
 
+def is_unlocked(call) -> bool:
+    """Sent once and opened again by a manager: the rep edits it and sends it again."""
+    return call.status == "saved" and call.first_submitted_at is not None
+
+
+def status_label(call) -> Optional[str]:
+    return "Unlocked" if is_unlocked(call) else LABELS["status"].get(call.status)
+
+
+def visit_no(call) -> str:
+    return f"DV-{call.planned_date.year}-{call.id:06d}"
+
+
 def label_flags(flags: Optional[str], settings: dict) -> List[str]:
     out = []
     for f in (flags or "").split(","):

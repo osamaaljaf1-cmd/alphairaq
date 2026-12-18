@@ -32,7 +32,7 @@ DEFAULTS: Dict[str, float] = {
 }
 PHARMACY_KINDS = ("reorder", "other_source", "order_promise", "postponing", "buying_not_paying", "credit_limit",
                   "bonus_only", "bonus_not_needed", "new_customer_lost")
-ALL_KINDS = PHARMACY_KINDS + ("doctor_gap", "area_gap", "area_growth", "returns_high")
+ALL_KINDS = PHARMACY_KINDS + ("doctor_gap", "area_gap", "area_growth", "returns_high", "visit_review")
 
 _ready = False
 
@@ -95,6 +95,8 @@ async def compute(db: AsyncSession, today: date, s: dict, pharmacy_ids: Optional
         out += await sig.postponing(db, base, today, s)
     if "buying_not_paying" in kinds:
         out += await sig.buying_not_paying(db, base, today, s, await credit_days(db))
+    if "visit_review" in kinds and pharmacy_ids is None:
+        out += await sig.visit_review(db, today, s)
     if kinds & {"area_gap", "area_growth"} and pharmacy_ids is None:
         out += [d for d in await sig.area_signals(db, base, today, s) if d["kind"] in kinds]
     return out

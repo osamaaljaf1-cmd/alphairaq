@@ -113,7 +113,9 @@ async def _out(db: AsyncSession, call: DoctorCalls, settings: dict, full: bool =
     doctor = await db.get(Doctors, call.doctor_id)
     out = {c.name: getattr(call, c.name) for c in DoctorCalls.__table__.columns}
     out["doctor_name"] = doctor.name if doctor else None
-    out["status_label"] = rules.LABELS["status"].get(call.status)
+    out["status_label"] = rules.status_label(call)
+    out["unlocked"] = rules.is_unlocked(call)
+    out["visit_no"] = rules.visit_no(call)
     out["call_type_label"] = rules.LABELS["call_type"].get(call.call_type or "")
     out["flag_labels"] = rules.label_flags(call.flags, settings)
     out["location_label"] = (rules.LABELS["location"]["no_gps"] if call.check_in_lat is None
@@ -122,6 +124,16 @@ async def _out(db: AsyncSession, call: DoctorCalls, settings: dict, full: bool =
     out["rep_name"] = rep.name if rep else None
     if not full:
         return out
+    # the report's header (the design doc's "DOCTOR VISIT REPORT")
+    profile = (await db.execute(select(DoctorProfiles).where(DoctorProfiles.doctor_id == call.doctor_id))).scalars().first()
+    manager = await db.get(Representatives, call.manager_id) if call.manager_id else None
+    workplace = (profile.workplace_name if profile and profile.workplace_name else None) or (doctor.hospital if doctor else None)
+    out["specialty"] = doctor.specialty if doctor else None
+    out["area"] = doctor.area if doctor else None
+    out["doctor_class"] = (await classify(db, "doctor", [call.doctor_id], call.planned_date, 0)).get(call.doctor_id, {}).get("tier")
+    out["workplace_type_label"] = rules.LABELS["workplace_type"].get(profile.workplace_type or "") if profile else None
+    out["clinic_address"] = ", ".join(x for x in (workplace, doctor.area if doctor else None) if x) or None
+    out["manager_name"] = manager.name if manager else None
     products, samples, objective = await rules.parts(db, call.id)
     names = dict((await db.execute(select(Products.id, Products.name).where(
         Products.id.in_({p.item_id for p in products} | {s.item_id for s in samples} | ({objective.item_id} if objective and objective.item_id else set()) or {-1})))).all())
@@ -134,6 +146,11 @@ async def _out(db: AsyncSession, call: DoctorCalls, settings: dict, full: bool =
                           "objection_code_id": o.objection_code_id, "objection": codes.get(o.objection_code_id), "note": o.note}
                          for o in (await db.execute(select(CallObjections).where(CallObjections.call_id == call.id))).scalars().all()]
     out["samples"] = [{"item_id": s.item_id, "item_name": names.get(s.item_id), "lot_no": s.lot_no, "quantity": s.quantity} for s in samples]
+    previous = (await db.execute(select(CallObjectives).where(CallObjectives.completed_in_call_id == call.id).order_by(
+        CallObjectives.id.desc()).limit(1))).scalars().first()
+    out["previous_objective"] = None if previous is None else {
+        "text": previous.text, "due_date": previous.due_date, "status": previous.status,
+        "status_label": rules.LABELS["objective_status"].get(previous.status)}
     out["objective"] = None if objective is None else {
         "id": objective.id, "text": objective.text, "due_date": objective.due_date, "item_id": objective.item_id,
         "item_name": names.get(objective.item_id) if objective.item_id else None, "status": objective.status,
@@ -161,15 +178,16 @@ class _Filters(BaseModel):
     rep_id: Optional[int] = None
     area_id: Optional[int] = None
     item_id: Optional[int] = None
-    status: Optional[str] = None
+    status: Optional[str] = None  # a status, or "unlocked" (sent once, opened again by a manager)
     visit_purpose: Optional[str] = None
+    review: bool = False  # only submitted calls with a review flag
 
 
 def _filters(date_from: Optional[date] = None, date_to: Optional[date] = None, doctor_id: Optional[int] = None,
              rep_id: Optional[int] = None, area_id: Optional[int] = None, item_id: Optional[int] = None,
-             status: Optional[str] = None, visit_purpose: Optional[str] = None) -> _Filters:
+             status: Optional[str] = None, visit_purpose: Optional[str] = None, review: bool = False) -> _Filters:
     return _Filters(date_from=date_from, date_to=date_to, doctor_id=doctor_id, rep_id=rep_id, area_id=area_id,
-                    item_id=item_id, status=status, visit_purpose=visit_purpose)
+                    item_id=item_id, status=status, visit_purpose=visit_purpose, review=review)
 
 
 async def _area_doctor_ids(db: AsyncSession, area_id: int):
@@ -198,10 +216,14 @@ async def _query(db: AsyncSession, user: UserResponse, f: _Filters):
         q = q.where(DoctorCalls.doctor_id.in_(await _area_doctor_ids(db, f.area_id)))
     if f.item_id:
         q = q.where(DoctorCalls.id.in_(select(CallProducts.call_id).where(CallProducts.item_id == f.item_id)))
-    if f.status:
+    if f.status == "unlocked":
+        q = q.where(DoctorCalls.status == "saved", DoctorCalls.first_submitted_at.isnot(None))
+    elif f.status:
         q = q.where(DoctorCalls.status == f.status)
     if f.visit_purpose:
         q = q.where(DoctorCalls.visit_purpose == f.visit_purpose)
+    if f.review:
+        q = q.where(DoctorCalls.status == "submitted", DoctorCalls.flags.isnot(None), DoctorCalls.flags != "")
     return q.order_by(DoctorCalls.planned_date.desc(), DoctorCalls.id.desc())
 
 
@@ -226,7 +248,7 @@ async def _rows(db: AsyncSession, calls: List[DoctorCalls], settings: dict) -> L
         row.update({
             "doctor_name": d.name if d else None, "area": d.area if d else None, "specialty": d.specialty if d else None,
             "rep_name": reps.get(c.rep_id), "manager_name": reps.get(c.manager_id) if c.manager_id else None,
-            "status_label": rules.LABELS["status"].get(c.status),
+            "status_label": rules.status_label(c), "unlocked": rules.is_unlocked(c),
             "call_type_label": rules.LABELS["call_type"].get(c.call_type or ""),
             "visit_purpose_label": rules.LABELS["visit_purpose"].get(c.visit_purpose or ""),
             "products": by_call.get(c.id, []), "products_count": len(by_call.get(c.id, [])),
@@ -245,7 +267,11 @@ async def list_calls(f: _Filters = Depends(_filters), skip: int = Query(0, ge=0)
     q = await _query(db, current_user, f)
     rows = (await db.execute(q.offset(skip).limit(limit + 1))).scalars().all()
     settings = await rules.get_settings(db)
-    return {"items": await _rows(db, list(rows[:limit]), settings), "has_more": len(rows) > limit}
+    total = (await db.execute(select(func.count()).select_from(q.order_by(None).subquery()))).scalar() or 0
+    flagged = await _query(db, current_user, f.model_copy(update={"review": True, "status": None}))
+    review_count = (await db.execute(select(func.count()).select_from(flagged.order_by(None).subquery()))).scalar() or 0
+    return {"items": await _rows(db, list(rows[:limit]), settings), "has_more": len(rows) > limit,
+            "total": total, "review_count": review_count}
 
 
 @router.get("/export")
@@ -330,7 +356,7 @@ async def today_plan(day: Optional[date] = None, db: AsyncSession = Depends(get_
             "plan_status": i.status, "reason": i.reason, "note": i.note,
             "last_visit": last.get(i.customer_id), "objective": _objective_out(objectives.get(i.customer_id), names),
             "call": None if c is None else {"id": c.id, "client_uuid": c.client_uuid, "status": c.status,
-                                            "status_label": rules.LABELS["status"].get(c.status)},
+                                            "status_label": rules.status_label(c)},
         })
     return {"day": day, "items": out}
 
@@ -649,8 +675,13 @@ async def submit_call(call_id: int, data: SubmitRequest, db: AsyncSession = Depe
     if not call.visit_purpose:
         raise HTTPException(status_code=422, detail="اختر غرض الزيارة (Visit Purpose)")
     stamp = rules.client_time(data.at, call.planned_date, not_before=call.check_in_at)
-    is_late = rules.late_state(call.planned_date, settings, approved=call.late_approved_at is not None,
-                               on=rules.local_date(stamp) if data.at else None)
+    if call.first_submitted_at is not None:
+        # a resubmit after a manager's unlock: the unlock is the approval, and the call stays as late
+        # (or on time) as it was when first sent (the user's rule, 2026-12-18)
+        is_late = bool(call.is_late)
+    else:
+        is_late = rules.late_state(call.planned_date, settings, approved=call.late_approved_at is not None,
+                                   on=rules.local_date(stamp) if data.at else None)
 
     doctor = await db.get(Doctors, call.doctor_id)
     first = products[0] if products else None
@@ -664,7 +695,8 @@ async def submit_call(call_id: int, data: SubmitRequest, db: AsyncSession = Depe
     call.first_submitted_at = call.first_submitted_at or stamp
     call.activity_log_id = log.id
     resubmit = call.first_submitted_at != stamp
-    await rules.close_open_objectives(db, call, objective.id)
+    if not resubmit:  # a resend after an unlock leaves the objectives of later visits alone
+        await rules.close_open_objectives(db, call, objective.id)
     await db.flush()
     call.status = "submitted"
     call.updated_at = rules.now()
@@ -731,6 +763,8 @@ async def unlock_call(call_id: int, data: ReasonRequest, db: AsyncSession = Depe
     settings = await rules.get_settings(db)
     rules.require_open_month(call.planned_date, settings)
     call.status, call.updated_at = "saved", rules.now()
+    if call.late_approved_at is None:  # the unlock lets the rep send it again, however old it is
+        call.late_approved_by, call.late_approved_at = current_user.name or str(current_user.id), rules.now()
     await rules.audit(db, call.id, "unlock", current_user.id, current_user.name, reason=data.reason.strip())
     await db.commit()
     return await _out(db, call, settings)

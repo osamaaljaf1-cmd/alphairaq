@@ -108,6 +108,9 @@ async def _names(db: AsyncSession, alerts: List[SmartAlerts]) -> dict:
         subject[("pharmacy", i)] = n
     for i, n in (await db.execute(select(Doctors.id, Doctors.name).where(Doctors.id.in_(dr or {-1})))).all():
         subject[("doctor", i)] = n
+    rp = {a.subject_id for a in alerts if a.subject_type == "rep"}
+    for i, n in (await db.execute(select(Representatives.id, Representatives.name).where(Representatives.id.in_(rp or {-1})))).all():
+        subject[("rep", i)] = n
     area = dict((await db.execute(select(Areas.id, Areas.name).where(Areas.id.in_(ar or {-1})))).all())
     for i in ar:
         subject[("area", i)] = area.get(i)
@@ -489,6 +492,8 @@ async def make_task(alert_id: int, data: TaskIn, db: AsyncSession = Depends(get_
         raise HTTPException(status_code=404, detail="التنبيه غير موجود")
     if a.status == "closed":
         raise HTTPException(status_code=400, detail="التنبيه مسكّر")
+    if a.subject_type == "rep":
+        raise HTTPException(status_code=400, detail="هذا تنبيه مراجعة زيارات، افتح الزيارات من صفحة زيارات الأطباء")
     if a.subject_type == "area":
         raise HTTPException(status_code=400, detail="تنبيه المنطقة ما يصير مهمة — حوّل صيدلياته وحدة وحدة من القائمة")
     if a.severity == "positive":
