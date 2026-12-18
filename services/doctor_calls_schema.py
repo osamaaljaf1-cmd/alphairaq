@@ -7,7 +7,7 @@
   - doctor calls and their audit rows are never deleted;
   - a submitted call is frozen: the only change is a manager's unlock (status back to saved);
     first_submitted_at never changes once set; a cancelled call never changes;
-  - the parts (products, objections, samples) of a submitted / cancelled call cannot be added,
+  - the parts (products, objections, samples, slides shown) of a submitted / cancelled call cannot be added,
     changed or removed (a draft's can);
   - no call in the future (the call's day after today in Baghdad).
   A customer merge moves the doctor of every call (services/customer_merge.py sets app.merge).
@@ -26,7 +26,7 @@ OBJECTIONS = (
     ("side_effects", "Side Effects"),
     ("other", "Other"),
 )
-CHILDREN = ("call_products", "call_objections", "call_samples")
+CHILDREN = ("call_products", "call_objections", "call_samples", "call_key_messages")
 NO_DELETE = ("doctor_calls", "call_audit_log")
 
 _FUNCTIONS = [

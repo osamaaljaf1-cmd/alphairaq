@@ -210,6 +210,7 @@ class DatabaseManager:
                 from services.customer_link import ensure_link_schema  # its models + the row-linking hook
                 from services.doctor_calls_schema import ensure_doctor_calls_schema
                 import models.doctor_calls  # noqa: F401  (its tables in create_all)
+                import models.detailing  # noqa: F401  (the detailing library)
 
                 async with self.engine.begin() as conn:
                     await conn.run_sync(Base.metadata.create_all)

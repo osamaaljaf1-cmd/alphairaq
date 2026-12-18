@@ -49,6 +49,7 @@ SETTINGS_RANGES = {
     "call_late_days": (0, 14), "call_month_lock_day": (1, 28),
 }
 MAX_PRODUCTS = 3
+MIN_SLIDE_SEC = 2  # a slide shown this long (or with a reaction) counts as shown (CLM)
 OBJECTIVE_REASON = "objective"  # cycle_day_items.reason of a call objective
 
 

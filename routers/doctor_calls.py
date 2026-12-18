@@ -24,6 +24,7 @@ from models.doctor_calls import (
     DoctorProfiles, ObjectionCodes,
 )
 from models.activity_logs import Activity_logs
+from models.detailing import CallKeyMessages, DetailingMaterials, MaterialSlides
 from models.areas import Areas
 from models.doctors import Doctors
 from models.orders import Orders
@@ -142,9 +143,29 @@ async def _out(db: AsyncSession, call: DoctorCalls, settings: dict, full: bool =
                         "commitment": p.commitment, "commitment_label": rules.LABELS["commitment"].get(p.commitment or "")}
                        for p in products]
     codes = dict((await db.execute(select(ObjectionCodes.id, ObjectionCodes.name))).all())
+    objections = (await db.execute(select(CallObjections).where(CallObjections.call_id == call.id))).scalars().all()
+    shown = (await db.execute(select(CallKeyMessages).where(CallKeyMessages.call_id == call.id).order_by(CallKeyMessages.sort))).scalars().all()
+    slide_rows = {r.id: r for r in (await db.execute(select(MaterialSlides).where(MaterialSlides.id.in_(
+        {k.slide_id for k in shown} | {o.slide_id for o in objections if o.slide_id} or {-1})))).scalars().all()}
+    mats = {r.id: r for r in (await db.execute(select(DetailingMaterials).where(DetailingMaterials.id.in_(
+        {s.material_id for s in slide_rows.values()} or {-1})))).scalars().all()}
+    more = {m.item_id for m in mats.values()} - set(names)
+    if more:
+        names.update(dict((await db.execute(select(Products.id, Products.name).where(Products.id.in_(more)))).all()))
+
+    def slide_info(sid):
+        sl = slide_rows.get(sid)
+        m = mats.get(sl.material_id) if sl else None
+        return {"slide_no": sl.sort_order if sl else None, "key_message": sl.key_message if sl else None,
+                "material_title": m.title if m else None, "material_type": m.type if m else None}
     out["objections"] = [{"item_id": o.item_id, "item_name": names.get(o.item_id) if o.item_id else None,
-                          "objection_code_id": o.objection_code_id, "objection": codes.get(o.objection_code_id), "note": o.note}
-                         for o in (await db.execute(select(CallObjections).where(CallObjections.call_id == call.id))).scalars().all()]
+                          "objection_code_id": o.objection_code_id, "objection": codes.get(o.objection_code_id), "note": o.note,
+                          "slide_id": o.slide_id, "slide_no": slide_info(o.slide_id)["slide_no"] if o.slide_id else None}
+                         for o in objections]
+    out["key_messages"] = [{"slide_id": k.slide_id, "item_id": k.item_id, "item_name": names.get(k.item_id), "version": k.version,
+                            "started_at": k.started_at, "duration_sec": k.duration_sec, "reaction": k.reaction,
+                            "reaction_label": rules.LABELS["reaction"].get(k.reaction or ""), **slide_info(k.slide_id)}
+                           for k in shown]
     out["samples"] = [{"item_id": s.item_id, "item_name": names.get(s.item_id), "lot_no": s.lot_no, "quantity": s.quantity} for s in samples]
     previous = (await db.execute(select(CallObjectives).where(CallObjectives.completed_in_call_id == call.id).order_by(
         CallObjectives.id.desc()).limit(1))).scalars().first()
@@ -536,6 +557,15 @@ class ObjectionIn(BaseModel):
     objection_code_id: int
     item_id: Optional[int] = None
     note: Optional[str] = Field(None, max_length=500)
+    slide_id: Optional[int] = None  # the slide on screen when the doctor objected (CLM)
+
+
+class KeyMessageIn(BaseModel):
+    """A slide shown in the call (the iPad keeps those seen 2 s or more, or with a reaction)."""
+    slide_id: int
+    started_at: Optional[datetime] = None
+    duration_sec: int = Field(..., ge=0, le=7200)
+    reaction: Optional[str] = None
 
 
 class SampleIn(BaseModel):
@@ -557,10 +587,44 @@ class SaveRequest(BaseModel):
     objections: Optional[List[ObjectionIn]] = None
     samples: Optional[List[SampleIn]] = None
     objective: Optional[ObjectiveIn] = None
+    key_messages: Optional[List[KeyMessageIn]] = Field(None, max_length=400)
     # set when sent (null clears): the purpose the rep picked, and an optional pharmacy
     visit_purpose: Optional[str] = None
     pharmacy_id: Optional[int] = None
     pharmacy_name: Optional[str] = Field(None, max_length=200)
+
+
+async def _save_key_messages(db: AsyncSession, call: DoctorCalls, shown: List[KeyMessageIn]) -> None:
+    """The slides shown (replaces the list). A product shown counts as discussed: it joins the call's
+    products when there is room (the iPad adds it too, so the rep sees it before sending)."""
+    for k in shown:
+        if k.reaction is not None and k.reaction not in REACTIONS:
+            raise HTTPException(status_code=422, detail="رد فعل غير معروف")
+    shown = [k for k in shown if k.duration_sec >= rules.MIN_SLIDE_SEC or k.reaction]
+    ids = {k.slide_id for k in shown}
+    slides = {sid: (mid, item, ver) for sid, mid, item, ver in (await db.execute(
+        select(MaterialSlides.id, DetailingMaterials.id, DetailingMaterials.item_id, DetailingMaterials.version)
+        .join(DetailingMaterials, DetailingMaterials.id == MaterialSlides.material_id)
+        .where(MaterialSlides.id.in_(ids or {-1})))).all()}
+    if ids - slides.keys():
+        raise HTTPException(status_code=422, detail="شريحة غير معروفة")
+    for row in (await db.execute(select(CallKeyMessages).where(CallKeyMessages.call_id == call.id))).scalars().all():
+        await db.delete(row)
+    await db.flush()
+    for n, k in enumerate(shown, start=1):
+        mid, item, ver = slides[k.slide_id]
+        db.add(CallKeyMessages(call_id=call.id, slide_id=k.slide_id, material_id=mid, item_id=item, version=ver,
+                               started_at=k.started_at, duration_sec=k.duration_sec, reaction=k.reaction, sort=n))
+    await db.flush()
+    have = (await db.execute(select(CallProducts).where(CallProducts.call_id == call.id).order_by(CallProducts.sort_order))).scalars().all()
+    items = [p.item_id for p in have]
+    top = max((p.sort_order for p in have), default=0)
+    for k in shown:
+        item = slides[k.slide_id][1]
+        if item not in items and len(items) < rules.MAX_PRODUCTS:
+            items.append(item)
+            top += 1
+            db.add(CallProducts(call_id=call.id, item_id=item, sort_order=top))
 
 
 async def _save_parts(db: AsyncSession, call: DoctorCalls, data: SaveRequest) -> None:
@@ -593,8 +657,13 @@ async def _save_parts(db: AsyncSession, call: DoctorCalls, data: SaveRequest) ->
         for row in (await db.execute(select(CallObjections).where(CallObjections.call_id == call.id))).scalars().all():
             await db.delete(row)
         await db.flush()
+        slide_ids = {o.slide_id for o in data.objections if o.slide_id}
+        if slide_ids and len(set((await db.execute(select(MaterialSlides.id).where(MaterialSlides.id.in_(slide_ids)))).scalars().all())) != len(slide_ids):
+            raise HTTPException(status_code=422, detail="شريحة غير معروفة")
         for o in data.objections:
-            db.add(CallObjections(call_id=call.id, item_id=o.item_id, objection_code_id=o.objection_code_id, note=o.note))
+            db.add(CallObjections(call_id=call.id, item_id=o.item_id, objection_code_id=o.objection_code_id, note=o.note, slide_id=o.slide_id))
+    if data.key_messages is not None:
+        await _save_key_messages(db, call, data.key_messages)
     if data.samples is not None:
         if any(s.quantity <= 0 for s in data.samples):
             raise HTTPException(status_code=422, detail="كمية كل عينة لازم عدد صحيح أكبر من صفر")

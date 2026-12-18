@@ -143,6 +143,7 @@ class CallObjections(Base):
     item_id = Column(Integer, ForeignKey("products.id"), nullable=True)
     objection_code_id = Column(Integer, ForeignKey("objection_codes.id"), nullable=False)
     note = Column(String, nullable=True)
+    slide_id = Column(Integer, nullable=True)  # material_slides.id on screen when the doctor objected (CLM)
 
 
 class CallSamples(Base):
