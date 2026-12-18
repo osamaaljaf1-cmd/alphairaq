@@ -155,6 +155,7 @@ class CallSamples(Base):
     item_id = Column(Integer, ForeignKey("products.id"), nullable=False)
     lot_no = Column(String, nullable=True)
     quantity = Column(Integer, nullable=False)
+    lot_id = Column(Integer, nullable=True)  # sample_lots.id: the lot out of the rep's stock (instruction 7)
 
 
 class CallObjectives(Base):

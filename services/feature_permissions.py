@@ -38,6 +38,9 @@ FEATURES: Dict[str, dict] = {
     "customers_merge": {"inherit": ("customers", "delete")},
     # double visit: the rep sees the scores of his reports (otherwise only what happened and what to work on)
     "coaching_rep_scores": {"roles": ("rep",)},
+    # medical samples: the manager writes a rep's monthly request, the print desk hands it out
+    "samples_request": {"roles": ("admin", "manager")},
+    "samples_print": {"roles": ("admin", "printing")},
 }
 
 

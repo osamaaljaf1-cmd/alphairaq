@@ -7,8 +7,9 @@
   - doctor calls and their audit rows are never deleted;
   - a submitted call is frozen: the only change is a manager's unlock (status back to saved);
     first_submitted_at never changes once set; a cancelled call never changes;
-  - the parts (products, objections, samples, slides shown) of a submitted / cancelled call cannot be added,
-    changed or removed (a draft's can);
+  - the parts (products, objections, samples, slides shown, the doctor's signature) of a submitted /
+    cancelled call cannot be added, changed or removed (a draft's can);
+  - the sample stock ledger (sample_transactions) is only ever added to: a correction is a new row;
   - no call in the future (the call's day after today in Baghdad).
   A customer merge moves the doctor of every call (services/customer_merge.py sets app.merge).
 
@@ -26,7 +27,8 @@ OBJECTIONS = (
     ("side_effects", "Side Effects"),
     ("other", "Other"),
 )
-CHILDREN = ("call_products", "call_objections", "call_samples", "call_key_messages")
+CHILDREN = ("call_products", "call_objections", "call_samples", "call_key_messages", "call_signatures")
+LEDGER = ("sample_transactions",)  # only ever added to
 NO_DELETE = ("doctor_calls", "call_audit_log")
 
 _FUNCTIONS = [
@@ -69,6 +71,10 @@ BEGIN
   END IF;
   RETURN NEW;
 END $$""",
+    """CREATE OR REPLACE FUNCTION sample_ledger_frozen() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  RAISE EXCEPTION 'the sample stock ledger is only added to; record a reversing row instead';
+END $$""",
     """CREATE OR REPLACE FUNCTION doctor_call_child_guard() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE st VARCHAR;
 BEGIN
@@ -95,6 +101,8 @@ def _triggers() -> list:
                 "BEFORE INSERT OR UPDATE ON doctor_calls FOR EACH ROW EXECUTE FUNCTION doctor_calls_guard()"))
     for t in CHILDREN:
         out.append((t, f"trg_{t}_lock", f"BEFORE INSERT OR UPDATE OR DELETE ON {t} FOR EACH ROW EXECUTE FUNCTION doctor_call_child_guard()"))
+    for t in LEDGER:
+        out.append((t, f"trg_{t}_frozen", f"BEFORE UPDATE OR DELETE ON {t} FOR EACH ROW EXECUTE FUNCTION sample_ledger_frozen()"))
     return out
 
 

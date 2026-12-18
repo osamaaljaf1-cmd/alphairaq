@@ -6,12 +6,14 @@ Who does what (checked here, on the server):
 * a manager sees his team's calls, the admin everyone's (other roles with the page: by scope);
   manager / admin unlock a submitted call (reason required) and approve a late submit;
 * the objection list and the call settings: manager / admin."""
+import base64
+import binascii
 import json
 import logging
 from datetime import date, datetime, timedelta
 from typing import List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -25,6 +27,7 @@ from models.doctor_calls import (
 )
 from models.activity_logs import Activity_logs
 from models.detailing import CallKeyMessages, DetailingMaterials, MaterialSlides
+from models.samples import CallSignatures, SampleLots
 from models.areas import Areas
 from models.doctors import Doctors
 from models.orders import Orders
@@ -33,6 +36,7 @@ from models.products import Products
 from models.representatives import Representatives
 from schemas.auth import UserResponse
 from services import doctor_calls as rules
+from services import samples as stock_rules
 from services.access import require_view_any, visible_user_ids
 from services.area_scope import get_customer_scope
 from services.customer_classification import classify
@@ -166,7 +170,14 @@ async def _out(db: AsyncSession, call: DoctorCalls, settings: dict, full: bool =
                             "started_at": k.started_at, "duration_sec": k.duration_sec, "reaction": k.reaction,
                             "reaction_label": rules.LABELS["reaction"].get(k.reaction or ""), **slide_info(k.slide_id)}
                            for k in shown]
-    out["samples"] = [{"item_id": s.item_id, "item_name": names.get(s.item_id), "lot_no": s.lot_no, "quantity": s.quantity} for s in samples]
+    lot_rows = await stock_rules.lots(db, {s.lot_id for s in samples if s.lot_id})
+    out["samples"] = [{"item_id": s.item_id, "item_name": names.get(s.item_id), "lot_id": s.lot_id, "lot_no": s.lot_no,
+                       "expiry_date": lot_rows[s.lot_id].expiry_date if s.lot_id in lot_rows else None, "quantity": s.quantity}
+                      for s in samples]
+    sig = (await db.execute(select(CallSignatures.signed_at, CallSignatures.lat, CallSignatures.lng).where(
+        CallSignatures.call_id == call.id))).first()
+    out["signature"] = None if sig is None else {"signed_at": sig[0], "lat": sig[1], "lng": sig[2]}
+    out["coached_by"] = await _coached_by(db, call)
     previous = (await db.execute(select(CallObjectives).where(CallObjectives.completed_in_call_id == call.id).order_by(
         CallObjectives.id.desc()).limit(1))).scalars().first()
     out["previous_objective"] = None if previous is None else {
@@ -180,6 +191,22 @@ async def _out(db: AsyncSession, call: DoctorCalls, settings: dict, full: bool =
                      "at": a.at, "reason": a.reason}
                     for a in (await db.execute(select(CallAuditLog).where(CallAuditLog.call_id == call.id).order_by(CallAuditLog.id))).scalars().all()]
     return out
+
+
+async def _coached_by(db: AsyncSession, call: DoctorCalls) -> Optional[dict]:
+    """The manager's Double Visit at this doctor on the call's day, if he joined (scanned the QR)."""
+    from models.coaching import Coaching_sessions, Coaching_visits
+
+    row = (await db.execute(select(Coaching_sessions.id, Coaching_sessions.manager_user_id, Coaching_visits.rated_at).join(
+        Coaching_visits, Coaching_visits.session_id == Coaching_sessions.id).where(
+        Coaching_sessions.rep_user_id == call.user_id, Coaching_sessions.session_date == call.planned_date.isoformat(),
+        Coaching_visits.doctor_id == call.doctor_id, Coaching_visits.scanned_at.isnot(None)).order_by(
+        Coaching_visits.id.desc()).limit(1))).first()
+    if row is None:
+        return None
+    from routers.coaching import _display_name
+
+    return {"session_id": row[0], "manager_name": await _display_name(db, row[1]) or None, "rated": row[2] is not None}
 
 
 @router.get("/options")
@@ -570,8 +597,17 @@ class KeyMessageIn(BaseModel):
 
 class SampleIn(BaseModel):
     item_id: int
+    lot_id: Optional[int] = None  # the lot out of the rep's stock (required to send)
     lot_no: Optional[str] = Field(None, max_length=60)
     quantity: int
+
+
+class SignatureIn(BaseModel):
+    """The doctor's signature for the samples: a PNG data URL drawn on the iPad."""
+    image: str = Field(..., max_length=300_000)
+    signed_at: Optional[datetime] = None
+    lat: Optional[float] = Field(None, ge=-90, le=90)
+    lng: Optional[float] = Field(None, ge=-180, le=180)
 
 
 class ObjectiveIn(BaseModel):
@@ -588,6 +624,7 @@ class SaveRequest(BaseModel):
     samples: Optional[List[SampleIn]] = None
     objective: Optional[ObjectiveIn] = None
     key_messages: Optional[List[KeyMessageIn]] = Field(None, max_length=400)
+    signature: Optional[SignatureIn] = None  # sent = replaced; null = removed; left out = unchanged
     # set when sent (null clears): the purpose the rep picked, and an optional pharmacy
     visit_purpose: Optional[str] = None
     pharmacy_id: Optional[int] = None
@@ -625,6 +662,37 @@ async def _save_key_messages(db: AsyncSession, call: DoctorCalls, shown: List[Ke
             items.append(item)
             top += 1
             db.add(CallProducts(call_id=call.id, item_id=item, sort_order=top))
+
+
+def _png(data_url: str) -> bytes:
+    head, _, body = data_url.partition(",")
+    if head not in ("data:image/png;base64", ""):
+        raise HTTPException(status_code=422, detail="التوقيع لازم صورة PNG")
+    try:
+        raw = base64.b64decode(body if head else data_url, validate=True)
+    except (binascii.Error, ValueError):
+        raise HTTPException(status_code=422, detail="التوقيع غير صالح")
+    if not raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise HTTPException(status_code=422, detail="التوقيع لازم صورة PNG")
+    if len(raw) > stock_rules.MAX_SIGNATURE_BYTES:
+        raise HTTPException(status_code=413, detail="صورة التوقيع كبيرة")
+    return raw
+
+
+async def _save_signature(db: AsyncSession, call: DoctorCalls, sig: Optional[SignatureIn]) -> None:
+    row = (await db.execute(select(CallSignatures).where(CallSignatures.call_id == call.id))).scalars().first()
+    if sig is None:
+        if row is not None:
+            await db.delete(row)
+            await db.flush()
+        return
+    raw = _png(sig.image)
+    if row is None:
+        row = CallSignatures(call_id=call.id, created_at=rules.now())
+        db.add(row)
+    row.image, row.mime = raw, "image/png"
+    row.signed_at = rules.client_time(sig.signed_at, call.planned_date) if sig.signed_at else rules.now()
+    row.lat, row.lng = sig.lat, sig.lng
 
 
 async def _save_parts(db: AsyncSession, call: DoctorCalls, data: SaveRequest) -> None:
@@ -670,8 +738,15 @@ async def _save_parts(db: AsyncSession, call: DoctorCalls, data: SaveRequest) ->
         for row in (await db.execute(select(CallSamples).where(CallSamples.call_id == call.id))).scalars().all():
             await db.delete(row)
         await db.flush()
+        found = await stock_rules.lots(db, {s.lot_id for s in data.samples if s.lot_id})
         for s in data.samples:
-            db.add(CallSamples(call_id=call.id, item_id=s.item_id, lot_no=s.lot_no, quantity=s.quantity))
+            lot = found.get(s.lot_id) if s.lot_id else None
+            if s.lot_id and (lot is None or lot.item_id != s.item_id):
+                raise HTTPException(status_code=422, detail="الوجبة مو لهذا الصنف")
+            db.add(CallSamples(call_id=call.id, item_id=s.item_id, lot_id=s.lot_id,
+                               lot_no=lot.lot_no if lot else s.lot_no, quantity=s.quantity))
+    if "signature" in data.model_fields_set:
+        await _save_signature(db, call, data.signature)
     if data.objective is not None:
         row = (await db.execute(select(CallObjectives).where(CallObjectives.created_in_call_id == call.id))).scalars().first()
         if row is None:
@@ -715,7 +790,7 @@ async def save_call(call_id: int, data: SaveRequest, db: AsyncSession = Depends(
     await _save_parts(db, call, data)
     if was_unlocked:  # a change after the manager opened it
         await rules.audit(db, call.id, "edit", current_user.id, current_user.name,
-                          details={k: v for k, v in data.model_dump(exclude_none=True).items()})
+                          details={k: v for k, v in data.model_dump(exclude_none=True).items() if k != "signature"})
     await db.commit()
     return await _out(db, call, settings)
 
@@ -743,6 +818,14 @@ async def submit_call(call_id: int, data: SubmitRequest, db: AsyncSession = Depe
     rules.require_submittable(products, samples, objective)
     if not call.visit_purpose:
         raise HTTPException(status_code=422, detail="اختر غرض الزيارة (Visit Purpose)")
+    rows = [(s.item_id, s.lot_id, s.quantity) for s in samples]
+    if rows:
+        if (await db.execute(select(CallSignatures.id).where(CallSignatures.call_id == call.id))).first() is None:
+            raise HTTPException(status_code=422, detail="توقيع الطبيب مطلوب لاستلام العينات")
+        await stock_rules.check_call_samples(db, call.rep_id, call.id, call.planned_date, rows)
+    # the stock follows the call (also after an unlock: only the difference moves)
+    await stock_rules.settle_call(db, rep_id=call.rep_id, call_id=call.id, samples=rows,
+                                  by_user_id=str(current_user.id), by_name=current_user.name)
     stamp = rules.client_time(data.at, call.planned_date, not_before=call.check_in_at)
     if call.first_submitted_at is not None:
         # a resubmit after a manager's unlock: the unlock is the approval, and the call stays as late
@@ -806,6 +889,9 @@ async def cancel_call(call_id: int, data: ReasonRequest, db: AsyncSession = Depe
     settings = await rules.get_settings(db)
     rules.require_open_month(call.planned_date, settings)
     await rules.hide_mirror(db, call)
+    # samples it gave go back to the rep's stock (a reversing row)
+    await stock_rules.settle_call(db, rep_id=call.rep_id, call_id=call.id, samples=[],
+                                  by_user_id=str(current_user.id), by_name=current_user.name)
     objective = (await db.execute(select(CallObjectives).where(CallObjectives.created_in_call_id == call.id))).scalars().first()
     if objective is not None and objective.status == "open":
         objective.status = "dropped"
@@ -837,6 +923,16 @@ async def unlock_call(call_id: int, data: ReasonRequest, db: AsyncSession = Depe
     await rules.audit(db, call.id, "unlock", current_user.id, current_user.name, reason=data.reason.strip())
     await db.commit()
     return await _out(db, call, settings)
+
+
+@router.get("/{call_id:int}/signature")
+async def call_signature(call_id: int, db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
+    call = await _call(db, call_id)
+    await _readable(db, current_user, call)
+    row = (await db.execute(select(CallSignatures).where(CallSignatures.call_id == call.id))).scalars().first()
+    if row is None:
+        raise HTTPException(status_code=404, detail="لا يوجد توقيع")
+    return Response(content=row.image, media_type=row.mime, headers={"Cache-Control": "private, max-age=300"})
 
 
 @router.post("/{call_id:int}/approve-late")

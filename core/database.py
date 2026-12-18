@@ -211,6 +211,7 @@ class DatabaseManager:
                 from services.doctor_calls_schema import ensure_doctor_calls_schema
                 import models.doctor_calls  # noqa: F401  (its tables in create_all)
                 import models.detailing  # noqa: F401  (the detailing library)
+                import models.samples  # noqa: F401  (sample stock, requests, signatures)
 
                 async with self.engine.begin() as conn:
                     await conn.run_sync(Base.metadata.create_all)

@@ -248,6 +248,7 @@ _NEW_COLUMNS = {
     "products": ["deleted_at", "deleted_by"],
     "coaching_visits": ["doctor_id"],  # a double visit at a doctor (pharmacy_id 0)
     "call_objections": ["slide_id"],  # the slide on screen when the doctor objected
+    "call_samples": ["lot_id"],  # the lot out of the rep's sample stock
 }
 
 

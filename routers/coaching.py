@@ -40,6 +40,8 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/v1/coaching", tags=["coaching"])
 
+# the reps a manager coaches: pharmacy reps, and the medical reps (their doctor visits, instruction 7)
+REP_ROLES = ("rep", "scientific")
 OPTION_KINDS = ("criterion", "strength", "development", "goal", "training", "reason", "external")
 
 
@@ -162,7 +164,7 @@ async def _check_setup(db: AsyncSession, visit_reason: Optional[str], focus: Opt
 async def get_team(db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
     await _require_coach(db, current_user)
     team = await _team_ids(db, current_user)
-    q = select(Representatives).where(Representatives.role == "rep")
+    q = select(Representatives).where(Representatives.role.in_(REP_ROLES))
     if team is not None:
         q = q.where(Representatives.id.in_(team or [-1]))
     reps = (await db.execute(q.order_by(Representatives.name))).scalars().all()
@@ -283,11 +285,46 @@ async def start_session(data: StartSessionRequest, db: AsyncSession = Depends(ge
 
 # ---------------------------------------------------------------- joint visits
 
+async def rep_doctors(db: AsyncSession, s: Coaching_sessions) -> Dict[int, str]:
+    """The doctors a medical rep may visit with the manager that day: his own, and any doctor he has
+    a call with that day."""
+    from models.doctor_calls import DoctorCalls
+    from models.doctors import Doctors
+
+    rows = dict((await db.execute(select(Doctors.id, Doctors.name).where(
+        Doctors.representative_id == s.representative_id, Doctors.is_active.isnot(False)))).all())
+    called = set((await db.execute(select(DoctorCalls.doctor_id).where(
+        DoctorCalls.user_id == s.rep_user_id, DoctorCalls.planned_date == date.fromisoformat(s.session_date),
+        DoctorCalls.status != "cancelled"))).scalars().all()) - set(rows)
+    if called:
+        rows.update(dict((await db.execute(select(Doctors.id, Doctors.name).where(Doctors.id.in_(called)))).all()))
+    return {i: n or "" for i, n in rows.items()}
+
+
+async def _place(db: AsyncSession, s: Coaching_sessions, place_id: int) -> tuple:
+    """(pharmacy_id, doctor_id, name) of a check-in / QR place: a pharmacy id, or -doctor_id."""
+    if place_id < 0:
+        doctors = await rep_doctors(db, s)
+        if -place_id not in doctors:
+            raise HTTPException(status_code=422, detail="طبيب مو من أطباء المندوب")
+        return 0, -place_id, doctors[-place_id]
+    names = dict(await rep_pharmacies(db, s.representative_id))
+    if place_id not in names:
+        raise HTTPException(status_code=422, detail="صيدلية خارج منطقة المندوب")
+    return place_id, None, names[place_id]
+
+
+def _place_id(v: Coaching_visits) -> int:
+    return -v.doctor_id if v.doctor_id else v.pharmacy_id
+
+
 def _visit_out(v: Coaching_visits) -> dict:
     return {
         "visit_uuid": v.visit_uuid,
         "session_id": v.session_id,
         "pharmacy_id": v.pharmacy_id,
+        "doctor_id": v.doctor_id,
+        "place_id": _place_id(v),
         "pharmacy_name": v.pharmacy_name,
         "checkin_at": v.checkin_at,
         "scanned_at": v.scanned_at,
@@ -347,6 +384,8 @@ async def my_active_session(db: AsyncSession = Depends(get_db), current_user: Us
         "session_secret": s.session_secret,
         "plan": _loads(s.plan_json, []),
         "pharmacies": [{"id": pid, "name": name} for pid, name in sorted(pharmacies, key=lambda p: p[1])],
+        # a doctor visit: its QR / check-in carry -doctor_id in the place field
+        "doctors": [{"id": did, "name": name} for did, name in sorted((await rep_doctors(db, s)).items(), key=lambda d: d[1])],
     }
 
 
@@ -367,14 +406,12 @@ async def rep_checkin(data: CheckinRequest, db: AsyncSession = Depends(get_db), 
         raise HTTPException(status_code=403, detail="هذه الجولة ليست لك")
     if s.status != "active":
         raise HTTPException(status_code=409, detail="الجولة ليست نشطة")
-    names = dict(await rep_pharmacies(db, s.representative_id))
-    if data.pharmacy_id not in names:
-        raise HTTPException(status_code=422, detail="صيدلية خارج منطقة المندوب")
+    pharmacy_id, doctor_id, name = await _place(db, s, data.pharmacy_id)
     v = await _visit(db, data.visit_uuid)
     if v is None:
-        v = Coaching_visits(session_id=s.id, visit_uuid=data.visit_uuid, pharmacy_id=data.pharmacy_id, pharmacy_name=names[data.pharmacy_id])
+        v = Coaching_visits(session_id=s.id, visit_uuid=data.visit_uuid, pharmacy_id=pharmacy_id, doctor_id=doctor_id, pharmacy_name=name)
         db.add(v)
-    elif v.session_id != s.id or v.pharmacy_id != data.pharmacy_id:
+    elif v.session_id != s.id or _place_id(v) != data.pharmacy_id:
         raise HTTPException(status_code=400, detail="رمز الزيارة لا يطابق هذه الجولة")
     v.checkin_at = _utc(data.checkin_at) or _now()
     v.rep_lat, v.rep_lng, v.rep_acc = data.lat, data.lng, data.acc
@@ -416,10 +453,10 @@ async def manager_join(data: JoinRequest, db: AsyncSession = Depends(get_db), cu
     if v is None:
         if s.status != "active":
             raise HTTPException(status_code=409, detail="الجولة ليست نشطة")
-        names = dict(await rep_pharmacies(db, s.representative_id))
-        v = Coaching_visits(session_id=s.id, visit_uuid=qr.visit_uuid, pharmacy_id=qr.pharmacy_id, pharmacy_name=names.get(qr.pharmacy_id))
+        pharmacy_id, doctor_id, name = await _place(db, s, qr.pharmacy_id)
+        v = Coaching_visits(session_id=s.id, visit_uuid=qr.visit_uuid, pharmacy_id=pharmacy_id, doctor_id=doctor_id, pharmacy_name=name)
         db.add(v)
-    elif v.session_id != s.id or v.pharmacy_id != qr.pharmacy_id:
+    elif v.session_id != s.id or _place_id(v) != qr.pharmacy_id:
         raise HTTPException(status_code=400, detail="رمز الزيارة لا يطابق هذه الجولة")
     elif s.status not in ("active", "ended"):  # a replayed scan must not touch a sent report
         raise HTTPException(status_code=409, detail="أُرسل التقرير، لا يمكن تعديل الزيارة")
@@ -490,7 +527,7 @@ async def _can_view(db: AsyncSession, user: UserResponse, s: Coaching_sessions) 
     if user.id in (s.manager_user_id, s.rep_user_id):
         return
     role = await require_view_any(db, user, ("coaching",))
-    if role in ("rep", "manager"):
+    if role in REP_ROLES + ("manager",):
         raise HTTPException(status_code=403, detail="هذه الجولة ليست لك")
 
 
@@ -501,8 +538,19 @@ async def _link_rep_visits(db: AsyncSession, s: Coaching_sessions, visits: List[
 
     start, end = _day_bounds(s.session_date)
     changed = False
+    from models.doctor_calls import DoctorCalls
+
     for v in visits:
         if v.rep_activity_log_id is not None:
+            continue
+        if v.doctor_id:  # a doctor visit: the rep's submitted doctor call of that doctor that day
+            log_id = (await db.execute(select(DoctorCalls.activity_log_id).where(
+                DoctorCalls.user_id == s.rep_user_id, DoctorCalls.doctor_id == v.doctor_id,
+                DoctorCalls.planned_date == date.fromisoformat(s.session_date), DoctorCalls.status == "submitted",
+                DoctorCalls.activity_log_id.isnot(None)).order_by(DoctorCalls.id.desc()).limit(1))).scalars().first()
+            if log_id is not None:
+                v.rep_activity_log_id = log_id
+                changed = True
             continue
         log_id = (await db.execute(
             select(Activity_logs.id).where(
@@ -613,7 +661,15 @@ async def _session_detail(db: AsyncSession, s: Coaching_sessions) -> dict:
     ))).scalars().all() if p is not None]
 
     out = await _session_out(db, s)
-    out["visits"] = [dict(_visit_out(v), rep_visit_logged=v.rep_activity_log_id is not None, had_order=v.pharmacy_id in ordered) for v in visits]
+    from models.doctor_calls import DoctorCalls
+
+    calls = {}
+    if any(v.doctor_id for v in visits):  # the doctor call behind a doctor visit (its report opens from here)
+        calls = dict((await db.execute(select(DoctorCalls.activity_log_id, DoctorCalls.id).where(
+            DoctorCalls.activity_log_id.in_({v.rep_activity_log_id for v in visits if v.doctor_id and v.rep_activity_log_id} or {-1})))).all())
+    out["visits"] = [dict(_visit_out(v), rep_visit_logged=v.rep_activity_log_id is not None,
+                          had_order=bool(v.pharmacy_id) and v.pharmacy_id in ordered,
+                          doctor_call_id=calls.get(v.rep_activity_log_id) if v.doctor_id else None) for v in visits]
     out["summary"] = summarize(_summary_input(visits), s.route_time_score, await _criteria(db, visits))
     out["last_month_pct"] = round(sum(prev_pcts) / len(prev_pcts), 1) if prev_pcts else None
     out["signoff_overdue"] = _signoff_overdue(s)
@@ -644,7 +700,7 @@ def _hide_scores(out: dict) -> dict:
 async def _rep_hidden(db: AsyncSession, user: UserResponse) -> bool:
     """True when this user is a rep whose role may not see coaching scores."""
     role = await resolve_user_role(db, user)
-    return role == "rep" and not await has_feature(db, role, "coaching_rep_scores")
+    return role in REP_ROLES and not await has_feature(db, role, "coaching_rep_scores")
 
 
 async def _detail_for(db: AsyncSession, user: UserResponse, s: Coaching_sessions) -> dict:
@@ -663,7 +719,7 @@ async def list_sessions(
 ):
     role = await resolve_user_role(db, current_user)
     q = select(Coaching_sessions)
-    if role == "rep":
+    if role in REP_ROLES:
         q = q.where(Coaching_sessions.rep_user_id == current_user.id)
     elif role == "manager":
         q = q.where(Coaching_sessions.manager_user_id == current_user.id)
@@ -675,7 +731,7 @@ async def list_sessions(
     names: Dict[str, str] = {}
     for uid in {r.rep_user_id for r in rows} | {r.manager_user_id for r in rows}:
         names[uid] = await _display_name(db, uid)  # once per person, not twice per row
-    hidden = role == "rep" and await _rep_hidden(db, current_user)
+    hidden = role in REP_ROLES and await _rep_hidden(db, current_user)
     return [{
         "id": s.id, "session_date": s.session_date, "status": s.status,
         "representative_id": s.representative_id, "rep_name": names.get(s.rep_user_id, ""),
@@ -877,7 +933,7 @@ async def list_trainings(
 ):
     role = await require_view_any(db, current_user, ("coaching",))
     q = select(Coaching_trainings)
-    if role == "rep":
+    if role in REP_ROLES:
         q = q.where(Coaching_trainings.rep_user_id == current_user.id)
     elif role == "manager":
         team = await _team_ids(db, current_user)
