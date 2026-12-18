@@ -208,11 +208,14 @@ class DatabaseManager:
                 logger.info("🔧 Starting table creation...")
                 from core.data_guard import ensure_columns  # here: it imports the models
                 from services.customer_link import ensure_link_schema  # its models + the row-linking hook
+                from services.doctor_calls_schema import ensure_doctor_calls_schema
+                import models.doctor_calls  # noqa: F401  (its tables in create_all)
 
                 async with self.engine.begin() as conn:
                     await conn.run_sync(Base.metadata.create_all)
                     await conn.run_sync(ensure_columns)
                     await conn.run_sync(ensure_link_schema)
+                    await conn.run_sync(ensure_doctor_calls_schema)
                     self._initialized = True
                     logger.info("Tables initialized successfully")
                     logger.debug(f"[DB_OP] Create tables completed in {time.time() - start_time:.4f}s")

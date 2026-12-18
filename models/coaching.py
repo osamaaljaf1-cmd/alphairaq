@@ -59,8 +59,9 @@ class Coaching_visits(Base):
     id = Column(Integer, primary_key=True, index=True, autoincrement=True, nullable=False)
     session_id = Column(Integer, nullable=False, index=True)
     visit_uuid = Column(String, nullable=False, unique=True, index=True)  # made on the rep's phone
-    pharmacy_id = Column(Integer, nullable=False)
+    pharmacy_id = Column(Integer, nullable=False)  # 0 on a doctor visit (doctor_id set)
     pharmacy_name = Column(String, nullable=True)
+    doctor_id = Column(Integer, nullable=True)  # a double visit at a doctor
     checkin_at = Column(DateTime(timezone=True), nullable=True)
     scanned_at = Column(DateTime(timezone=True), nullable=True)
     rep_lat = Column(Float, nullable=True)

@@ -20,7 +20,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from models.activity_logs import Activity_logs
 from models.agreements import Agreements
-from models.cycle import Customer_types, Cycle_settings, Doctor_pharmacy_links, type_from_name
+from models.cycle import Customer_types, Cycle_settings, type_from_name
+from models.doctor_calls import DoctorPharmacies
 from models.doctors import Doctors
 from models.order_items import Order_items
 from models.orders import Orders
@@ -182,8 +183,8 @@ def required_per_month(settings: dict, tier: str) -> int:
 async def doctor_links(db: AsyncSession, doctor_ids: List[int]) -> Dict[int, List[dict]]:
     """doctor -> pharmacies he works with: added by hand, or in one of his agreements."""
     out: Dict[int, Dict[int, str]] = {}
-    for did, pid in (await db.execute(select(Doctor_pharmacy_links.doctor_id, Doctor_pharmacy_links.pharmacy_id).where(
-            Doctor_pharmacy_links.doctor_id.in_(doctor_ids or [-1])))).all():
+    for did, pid in (await db.execute(select(DoctorPharmacies.doctor_id, DoctorPharmacies.pharmacy_id).where(
+            DoctorPharmacies.doctor_id.in_(doctor_ids or [-1]), DoctorPharmacies.deleted_at.is_(None)))).all():
         out.setdefault(did, {})[pid] = "manual"
     for did, pid in (await db.execute(select(Agreements.doctor_id, Agreements.pharmacy_id).where(
             Agreements.doctor_id.in_(doctor_ids or [-1])).distinct())).all():

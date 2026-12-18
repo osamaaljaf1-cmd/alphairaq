@@ -246,6 +246,7 @@ _NEW_COLUMNS = {
     "doctors": _STATUS_COLS,
     "debts": ["deleted_at", "deleted_by"],
     "products": ["deleted_at", "deleted_by"],
+    "coaching_visits": ["doctor_id"],  # a double visit at a doctor (pharmacy_id 0)
 }
 
 
@@ -254,6 +255,8 @@ def _col_type(col: str, pg: bool) -> str:
         return "BOOLEAN"
     if col == "reactivate_on":
         return "DATE"
+    if col.endswith("_id"):
+        return "INTEGER"
     if col.endswith("_at"):
         return "TIMESTAMP WITH TIME ZONE" if pg else "DATETIME"
     return "VARCHAR"

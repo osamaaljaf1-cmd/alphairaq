@@ -21,9 +21,11 @@ from dependencies.auth import get_current_user
 from models.areas import Areas
 from models.cycle import (
     CUSTOMER_TYPES, DAILY_VISITS_RANGE, LOYALTY, REP_ROLES, TIERS, Customer_classifications, Customer_types, Cycle_week_days,
-    Cycle_weeks, Doctor_pharmacy_links, Rep_daily_targets, plan_kind,
+    Cycle_weeks, Rep_daily_targets, plan_kind,
 )
+from models.doctor_calls import DoctorPharmacies
 from models.doctors import Doctors
+from core.data_guard import actor_label
 from models.pharmacies import Pharmacies
 from models.representatives import Representatives
 from routers.coaching import _display_name, _rep_area_groups, _team_ids
@@ -499,11 +501,15 @@ async def add_doctor_link(data: DoctorLinkRequest, db: AsyncSession = Depends(ge
     await _can_link(db, current_user, data.doctor_id)
     if await db.get(Pharmacies, data.pharmacy_id) is None:
         raise HTTPException(status_code=422, detail="الصيدلية غير موجودة")
-    exists = (await db.execute(select(Doctor_pharmacy_links.id).where(
-        Doctor_pharmacy_links.doctor_id == data.doctor_id, Doctor_pharmacy_links.pharmacy_id == data.pharmacy_id))).first()
-    if exists:
+    row = (await db.execute(select(DoctorPharmacies).where(
+        DoctorPharmacies.doctor_id == data.doctor_id, DoctorPharmacies.pharmacy_id == data.pharmacy_id))).scalars().first()
+    if row is not None and row.deleted_at is None:
         raise HTTPException(status_code=409, detail="الصيدلية مربوطة بالطبيب مسبقاً")
-    db.add(Doctor_pharmacy_links(doctor_id=data.doctor_id, pharmacy_id=data.pharmacy_id, created_by=current_user.id, created_at=_now()))
+    if row is not None:  # removed before: linked again
+        row.deleted_at = row.deleted_by = None
+        row.created_by, row.created_at = current_user.id, _now()
+    else:
+        db.add(DoctorPharmacies(doctor_id=data.doctor_id, pharmacy_id=data.pharmacy_id, created_by=current_user.id, created_at=_now()))
     await db.commit()
     return (await doctor_links(db, [data.doctor_id])).get(data.doctor_id, [])
 
@@ -511,10 +517,11 @@ async def add_doctor_link(data: DoctorLinkRequest, db: AsyncSession = Depends(ge
 @router.delete("/doctor-links/{doctor_id}/{pharmacy_id}")
 async def remove_doctor_link(doctor_id: int, pharmacy_id: int, db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
     await _can_link(db, current_user, doctor_id)
-    row = (await db.execute(select(Doctor_pharmacy_links).where(
-        Doctor_pharmacy_links.doctor_id == doctor_id, Doctor_pharmacy_links.pharmacy_id == pharmacy_id))).scalars().first()
-    if row is not None:
-        await db.delete(row)
+    row = (await db.execute(select(DoctorPharmacies).where(
+        DoctorPharmacies.doctor_id == doctor_id, DoctorPharmacies.pharmacy_id == pharmacy_id,
+        DoctorPharmacies.deleted_at.is_(None)))).scalars().first()
+    if row is not None:  # kept, marked removed
+        row.deleted_at, row.deleted_by = _now(), actor_label()
         await db.commit()
     return {"ok": True}
 

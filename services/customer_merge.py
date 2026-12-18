@@ -63,6 +63,9 @@ def _q(name: str) -> str:
 def _move(sync_conn, kind: str, src: int, dst: int, dst_name: str, dry_run: bool) -> Tuple[Dict[str, int], Dict[str, int]]:
     moved: Dict[str, int] = {}
     kept: Dict[str, int] = {}
+    pg = sync_conn.dialect.name == "postgresql"
+    if pg and not dry_run:  # the doctor-call guard lets a merge move a frozen call's doctor
+        sync_conn.execute(text("SELECT set_config('app.merge', 'on', true)"))
     for p in _plan(sync_conn, kind):
         t, col = _q(p["table"]), _q(p["col"])
         where = f"{col} = :src" + (f" AND {_q(p['kind_col'])} = :kind" if p["kind_col"] else "")
@@ -94,6 +97,8 @@ def _move(sync_conn, kind: str, src: int, dst: int, dst_name: str, dry_run: bool
             moved[p["table"]] = moved.get(p["table"], 0) + 1
             if not dry_run:
                 sync_conn.execute(text(f"UPDATE {t} SET {sets} WHERE id = :rid"), {**params, "rid": row["id"]})
+    if pg and not dry_run:
+        sync_conn.execute(text("SELECT set_config('app.merge', 'off', true)"))
     return moved, kept
 
 

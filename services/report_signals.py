@@ -24,7 +24,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from models.activity_logs import Activity_logs
 from models.areas import Areas
 from models.collection_appointments import CollectionAppointments
-from models.cycle import Customer_types, Doctor_pharmacy_links, type_from_name
+from models.cycle import Customer_types, type_from_name
+from models.doctor_calls import DoctorPharmacies
 from models.debts import Debts
 from models.doctors import Doctors
 from models.order_items import Order_items
@@ -269,8 +270,8 @@ async def doctor_gap(db: AsyncSession, base: Snapshot, today: date, s: dict, pha
         return []
     doctor_ids = {d for d, _ in groups}
     links: Dict[int, set] = {}
-    for did, pid in (await db.execute(select(Doctor_pharmacy_links.doctor_id, Doctor_pharmacy_links.pharmacy_id).where(
-            Doctor_pharmacy_links.doctor_id.in_(doctor_ids)))).all():
+    for did, pid in (await db.execute(select(DoctorPharmacies.doctor_id, DoctorPharmacies.pharmacy_id).where(
+            DoctorPharmacies.doctor_id.in_(doctor_ids), DoctorPharmacies.deleted_at.is_(None)))).all():
         links.setdefault(did, set()).add(pid)
     doctors = dict((await db.execute(select(Doctors.id, Doctors.name).where(Doctors.id.in_(doctor_ids)))).all())
     bought: Dict[tuple, date] = {}  # (pharmacy, product) -> the last day it bought
