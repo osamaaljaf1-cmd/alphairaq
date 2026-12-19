@@ -4,7 +4,7 @@ from typing import List, Optional
 
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.database import get_db
@@ -28,6 +28,7 @@ class Return_itemsData(BaseModel):
     quantity: int
     unit_price: Optional[float] = None  # the screen sends null when no price is typed
     agreement_id: Optional[int] = None  # null for every item without a doctor agreement
+    bonus_quantity: Optional[int] = Field(None, ge=0)  # free goods returned with it (no value)
 
 
 class Return_itemsUpdateData(BaseModel):
@@ -37,6 +38,7 @@ class Return_itemsUpdateData(BaseModel):
     quantity: Optional[int] = None
     unit_price: Optional[float] = None
     agreement_id: Optional[int] = None
+    bonus_quantity: Optional[int] = Field(None, ge=0)
 
 
 class Return_itemsResponse(BaseModel):
@@ -48,6 +50,7 @@ class Return_itemsResponse(BaseModel):
     quantity: int
     unit_price: Optional[float] = None
     agreement_id: Optional[int] = None
+    bonus_quantity: Optional[int] = None
 
     class Config:
         from_attributes = True

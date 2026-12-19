@@ -13,3 +13,5 @@ class Return_items(Base):
     quantity = Column(Integer, nullable=False)
     unit_price = Column(Float, nullable=True)
     agreement_id = Column(Integer, nullable=True)
+    # free goods (بونص) returned with the item: a count, adds nothing to the return's value
+    bonus_quantity = Column(Integer, nullable=True)

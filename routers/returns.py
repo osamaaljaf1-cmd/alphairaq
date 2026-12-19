@@ -224,6 +224,28 @@ async def returns_ledger(
     return {str(k): v for k, v in (await return_ledger(db, wanted)).items()}
 
 
+@router.get("/entered-by")
+async def returns_entered_by(
+    ids: str = Query(..., description="Comma-separated return ids"),
+    current_user: UserResponse = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Who entered each return (its rep, or the account's name): {return id: {user_id, name}}, for the
+    rep filter of the returns page. Declared before /{id} so the path is not an id."""
+    from models.app_users import App_users
+
+    await require_view_any(db, current_user, ("returns",))
+    try:
+        wanted = [int(i) for i in ids.split(",") if i.strip()][:500]
+    except ValueError:
+        raise HTTPException(status_code=422, detail="ids must be numbers")
+    rows = (await db.execute(select(Returns.id, Returns.user_id).where(Returns.id.in_(wanted or [-1])))).all()
+    uids = {u for _, u in rows if u}
+    reps = dict((await db.execute(select(Representatives.user_id, Representatives.name).where(Representatives.user_id.in_(uids or {""})))).all())
+    users = dict((await db.execute(select(App_users.user_id, App_users.name).where(App_users.user_id.in_(uids or {""})))).all())
+    return {str(i): {"user_id": u, "name": (reps.get(u) or users.get(u) or "").strip() or None} for i, u in rows}
+
+
 @router.get("/{id}", response_model=ReturnsResponse)
 async def get_returns(
     id: int,

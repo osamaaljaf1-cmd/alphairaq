@@ -249,6 +249,7 @@ _NEW_COLUMNS = {
     "coaching_visits": ["doctor_id"],  # a double visit at a doctor (pharmacy_id 0)
     "call_objections": ["slide_id"],  # the slide on screen when the doctor objected
     "call_samples": ["lot_id"],  # the lot out of the rep's sample stock
+    "return_items": ["bonus_quantity"],  # free goods returned with an item
     "cycle_week_days": ["shift_split", "evening_area_id"],  # shift_split unused; evening_area_id: a two-shift rep's evening area
 }
 
@@ -258,7 +259,7 @@ def _col_type(col: str, pg: bool) -> str:
         return "BOOLEAN"
     if col == "reactivate_on":
         return "DATE"
-    if col.endswith("_id"):
+    if col.endswith("_id") or col == "bonus_quantity":
         return "INTEGER"
     if col.endswith("_at"):
         return "TIMESTAMP WITH TIME ZONE" if pg else "DATETIME"
