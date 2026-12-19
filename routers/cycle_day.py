@@ -31,7 +31,8 @@ from services.customer_classification import classify
 from services.cycle_day import (
     PRIORITY, adherence, backup_count, candidates, capacity, daily_target, day_started, distance_m, locations, debt_names, fieldwork, item_state, pharmacy_keys, shifts_for,
 )
-from services.cycle_plan import bought_since, doctor_links, get_settings
+from services.cycle_plan import bought_since, customer_types, doctor_links, get_settings
+from services.shift_split import SHIFTS, day_split, describe, shift_of, total, type_fits
 
 logger = logging.getLogger(__name__)
 
@@ -68,6 +69,28 @@ async def _area_scope(db: AsyncSession, rep: Representatives, area_id: int) -> L
     return groups[area_id]["area_ids"] if area_id in groups else [area_id]
 
 
+async def _split_of(db: AsyncSession, rep: Representatives, d: date) -> tuple[Optional[dict], Optional[str]]:
+    """A sales rep's morning/evening split of the day, and where it comes from (services/shift_split.py)."""
+    if plan_kind(rep.role) != "sales":
+        return None, None
+    return await day_split(db, rep.id, d)
+
+
+async def _shift_areas(db: AsyncSession, rep: Representatives, split: dict, day_area: Optional[int]) -> Dict[str, List[int]]:
+    """Each shift's area ids (its own area, else the day's), sub-areas included."""
+    groups = await _area_ids_of(db, rep)
+    out = {}
+    for s in SHIFTS:
+        aid = split[s]["area_id"] or day_area
+        out[s] = (groups[aid]["area_ids"] if aid in groups else [aid]) if aid else []
+    return out
+
+
+async def _ptypes(db: AsyncSession, ids) -> Dict[int, str]:
+    rows = (await db.execute(select(Pharmacies.id, Pharmacies.name).where(Pharmacies.id.in_(list(ids) or [-1])))).all()
+    return await customer_types(db, rows)
+
+
 async def _items(db: AsyncSession, rep_id: int, d: date) -> List[Cycle_day_items]:
     return list((await db.execute(select(Cycle_day_items).where(
         Cycle_day_items.representative_id == rep_id, Cycle_day_items.plan_date == d.isoformat()
@@ -97,12 +120,17 @@ async def _day_out(db: AsyncSession, user: UserResponse, rep: Representatives, d
     debt_of = await debt_names(db, {p: keys.get(p, []) for p in ph_ids})
     links = await doctor_links(db, list(dr_ids))
     bought = await bought_since(db, {l["pharmacy_id"] for ls in links.values() for l in ls}, _today() - timedelta(days=30))
+    ptypes = await customer_types(db, [(i, n[0]) for i, n in names["pharmacy"].items()])
+    split, split_source = await _split_of(db, rep, d)
+    week_day = await _week_day(db, rep.id, d)
+    area_sets = await _shift_areas(db, rep, split, (week_day or {}).get("area_id")) if split else {}
 
     def base(k: str, cid: int) -> dict:
         n = names[k].get(cid, (None, None, None))
         out = {"kind": k, "customer_id": cid, "name": n[0], "area_id": n[1], "area_name": n[2]}
         if k == "pharmacy":
             out["debt_name"] = debt_of.get(cid)
+            out["customer_type"] = ptypes.get(cid)
         else:
             out["linked_pharmacies"] = [{"name": l["name"], "bought_30d": l["pharmacy_id"] in bought} for l in links.get(cid, [])]
         return out
@@ -120,11 +148,15 @@ async def _day_out(db: AsyncSession, user: UserResponse, rep: Representatives, d
     unplanned_visits = []
     for k, cid, v in extra:
         collected = sum(paid.get((d, key), 0.0) for key in keys.get(cid, [])) if k == "pharmacy" else 0.0
-        unplanned_visits.append({**base(k, cid), "id": None, "shift": "evening" if k == "doctor" else "day", "reason": "unplanned",
+        shift = "evening" if k == "doctor" else shift_of(split, ptypes.get(cid), names[k].get(cid, (0, None))[1], area_sets) if split else "day"
+        unplanned_visits.append({**base(k, cid), "id": None, "shift": shift, "reason": "unplanned",
                                  "tags": [], "code": None, "amount": None, "planned": False, "status": "done",
                                  "visited_at": v["at"], "log_id": v["log_id"], "collected": round(collected, 2)})
-    target = await daily_target(db, rep.id, settings) if kind == "sales" else None
-    cap = capacity(settings, kind, target)
+    target = (total(split) if split else await daily_target(db, rep.id, settings)) if kind == "sales" else None
+    cap = capacity(settings, kind, target, split)
+    for r in rows:
+        if r["shift"] not in cap:  # a call planned before the day was split (or unsplit)
+            r["shift"] = shift_of(split, r.get("customer_type"), r["area_id"], area_sets) if split else next(iter(cap))
     for s, c in cap.items():
         # a replacement stands in for the main call it replaced
         c["count"] = sum(1 for r in rows if r["shift"] == s and (not r.get("backup") or r["reason"] == "replacement")
@@ -136,13 +168,22 @@ async def _day_out(db: AsyncSession, user: UserResponse, rep: Representatives, d
     return {
         "date": d.isoformat(), "rep_id": rep.id, "rep_name": rep.name, "plan_kind": kind,
         "editable": (own or manages) and d >= _today(), "own": own, "is_today": d == _today(),
-        "started_at": started, "week_day": await _week_day(db, rep.id, d),
+        "started_at": started, "week_day": week_day,
+        "split": describe(split, await _area_names(db, area_set_ids(split))) if split else None, "split_source": split_source,
         "items": rows, "unplanned_visits": unplanned_visits,
         "stats": adherence(rows + unplanned_visits), "capacity": cap,
         "daily_target": target, "backup_target": backup_count(settings, target) if target else 0,
         "backup_count": sum(1 for r in rows if r["backup"] and r["reason"] != "replacement" and r["status"] not in ("postponed", "skipped")),
         "collect_total": round(sum(r["amount"] or 0 for r in rows if r["reason"] == "collection" and r["status"] != "postponed"), 2),
     }
+
+
+def area_set_ids(split: dict) -> set:
+    return {split[s]["area_id"] for s in SHIFTS if split[s]["area_id"]}
+
+
+async def _area_names(db: AsyncSession, ids) -> Dict[int, str]:
+    return dict((await db.execute(select(Areas.id, Areas.name).where(Areas.id.in_(list(ids) or [-1])))).all())
 
 
 def _editable_day(value: str) -> date:
@@ -232,6 +273,9 @@ async def autofill_day(plan_date: str, data: AutoFillRequest, db: AsyncSession =
     rep = await _plan_rep(db, current_user, data.rep_id)
     d = _editable_day(plan_date)
     area_id = data.area_id or ((await _week_day(db, rep.id, d)) or {}).get("area_id")
+    split, _src = await _split_of(db, rep, d)
+    if split:
+        return await _autofill_split(db, current_user, rep, d, split, area_id)
     if not area_id:
         raise HTTPException(status_code=422, detail="حدّد منطقة اليوم أولاً (من الخطة الأسبوعية أو هنا)")
     area_ids = await _area_scope(db, rep, area_id)
@@ -241,7 +285,7 @@ async def autofill_day(plan_date: str, data: AutoFillRequest, db: AsyncSession =
     taken = {(i.kind, i.customer_id) for i in items}
     target = await daily_target(db, rep.id, settings) if kind == "sales" else None
     cap = capacity(settings, kind, target)
-    count = {s: sum(1 for i in items if i.shift == s and i.status == "open" and (not i.backup or i.reason == "replacement")) for s in cap}
+    count = {s: sum(1 for i in items if (i.shift == s or len(cap) == 1) and i.status == "open" and (not i.backup or i.reason == "replacement")) for s in cap}
     reserve_left = (backup_count(settings, target) - sum(1 for i in items if i.backup and i.reason != "replacement" and i.status == "open")) if target else 0
     planned = (await day_started(db, rep.id, rep.user_id, d)) is None
     order = max([i.sort_order for i in items] or [0]) + 1
@@ -277,6 +321,76 @@ async def autofill_day(plan_date: str, data: AutoFillRequest, db: AsyncSession =
     return out
 
 
+async def _autofill_split(db: AsyncSession, user: UserResponse, rep: Representatives, d: date, split: dict, day_area: Optional[int]) -> dict:
+    """A split sales day: each shift filled from its own kind of customer and area (its own, else the
+    day's) up to its number, most urgent first (a collection appointment always goes in); then the
+    reserve from what was left of both. ``short_shifts`` says what each shift could not fill."""
+    missing = [s for s in SHIFTS if not split[s]["area_id"] and not day_area]
+    if missing:
+        raise HTTPException(status_code=422, detail="حدّد منطقة اليوم أولاً — " + " و".join(
+            "الفترة الصباحية" if s == "morning" else "الفترة المسائية" for s in missing) + " تاخذ منطقة اليوم")
+    groups = await _area_ids_of(db, rep)
+    allowed = {a for g in groups.values() for a in g["area_ids"]}
+    settings = await get_settings(db)
+    items = await _items(db, rep.id, d)
+    taken = {(i.kind, i.customer_id) for i in items}
+    target = total(split)
+    cap = capacity(settings, "sales", target, split)
+    shift_ids = await _shift_areas(db, rep, split, day_area)
+    names = await _names(db, "pharmacy", {i.customer_id for i in items if i.kind == "pharmacy"})
+    types = await customer_types(db, [(i, n[0]) for i, n in names.items()])
+
+    def fit(i: Cycle_day_items) -> str:
+        return i.shift if i.shift in cap else shift_of(split, types.get(i.customer_id), names.get(i.customer_id, (0, None))[1], shift_ids)
+
+    count = {s: sum(1 for i in items if fit(i) == s and i.status == "open" and (not i.backup or i.reason == "replacement")) for s in cap}
+    reserve_left = backup_count(settings, target) - sum(1 for i in items if i.backup and i.reason != "replacement" and i.status == "open")
+    planned = (await day_started(db, rep.id, rep.user_id, d)) is None
+    order = max([i.sort_order for i in items] or [0]) + 1
+    added = added_backup = 0
+    left: List[tuple] = []
+    short = []
+    area_names = await _area_names(db, {split[s]["area_id"] or day_area for s in SHIFTS})
+    for s in SHIFTS:
+        aid = split[s]["area_id"] or day_area
+        if aid not in allowed:
+            raise HTTPException(status_code=422, detail=f"منطقة {'الفترة الصباحية' if s == 'morning' else 'الفترة المسائية'} ({area_names.get(aid, aid)}) مو من مناطق المندوب")
+        cands = await candidates(db, rep.user_id, shift_ids[s], d, settings, "sales")
+        ctypes = await customer_types(db, [(c["id"], c["name"]) for c in cands])
+        for c in cands:
+            if (c["kind"], c["id"]) in taken or not type_fits(split[s]["type"], ctypes.get(c["id"])):
+                continue
+            must = c["reason"] == "collection" and c.get("appointment_date")
+            if count[s] >= cap[s]["max"] and not must:
+                left.append((s, c, sum(1 for x in left if x[0] == s)))
+                continue
+            db.add(_new_item(rep, d, c, s, planned, order, user))
+            taken.add((c["kind"], c["id"]))
+            count[s] += 1
+            added += 1
+            order += 1
+        short.append({"shift": s, "short": max(0, cap[s]["max"] - count[s]), "area_name": area_names.get(aid)})
+    # most urgent first; among equals the shifts take turns, each in its own ranking
+    left.sort(key=lambda x: (PRIORITY[x[1]["reason"]], x[2]))
+    for s, c, _n in left:
+        if reserve_left <= 0:
+            break
+        if (c["kind"], c["id"]) in taken:
+            continue
+        db.add(_new_item(rep, d, c, s, planned, order, user, backup=True))
+        taken.add((c["kind"], c["id"]))
+        reserve_left -= 1
+        added_backup += 1
+        order += 1
+    await db.commit()
+    out = await _day_out(db, user, rep, d)
+    out["added"], out["added_backup"] = added, added_backup
+    out["short"] = sum(x["short"] for x in short)
+    out["short_shifts"] = [x for x in short if x["short"]]
+    out["area_name"] = None
+    return out
+
+
 class AddItemRequest(BaseModel):
     kind: str
     customer_id: int
@@ -293,14 +407,22 @@ async def add_item(plan_date: str, data: AddItemRequest, db: AsyncSession = Depe
     want = "pharmacy" if kind == "sales" else "doctor"
     if data.kind != want:
         raise HTTPException(status_code=422, detail="خطة المبيعات للصيدليات، وخطة الإعلام الطبي للأطباء")
-    shift = data.shift or shifts_for(kind)[-1]
-    if shift not in shifts_for(kind):
-        raise HTTPException(status_code=422, detail="فترة غير معروفة")
+    split, _src = await _split_of(db, rep, d)
     model = Pharmacies if want == "pharmacy" else Doctors
     customer = await db.get(model, data.customer_id)
     allowed = {a for g in (await _area_ids_of(db, rep)).values() for a in g["area_ids"]}
     if customer is None or (customer.area_id not in allowed and customer.representative_id != rep.id):
         raise HTTPException(status_code=403, detail="الزبون ليس ضمن مناطق المندوب")
+    if data.shift:
+        shift = data.shift
+    elif split:  # the shift of its kind of customer (a warehouse goes to the warehouses' shift)
+        ctype = (await customer_types(db, [(customer.id, customer.name)])).get(customer.id)
+        day_area = ((await _week_day(db, rep.id, d)) or {}).get("area_id")
+        shift = shift_of(split, ctype, customer.area_id, await _shift_areas(db, rep, split, day_area))
+    else:
+        shift = shifts_for(kind)[-1]
+    if shift not in shifts_for(kind, split):
+        raise HTTPException(status_code=422, detail="فترة غير معروفة")
     if (await db.execute(select(Cycle_day_items.id).where(
             Cycle_day_items.representative_id == rep.id, Cycle_day_items.plan_date == d.isoformat(),
             Cycle_day_items.kind == want, Cycle_day_items.customer_id == data.customer_id))).first():
@@ -349,7 +471,7 @@ async def update_item(item_id: int, data: ItemUpdate, db: AsyncSession = Depends
     rep, item = await _plan_item(db, current_user, item_id)
     d = date.fromisoformat(item.plan_date)
     if data.shift is not None:
-        if data.shift not in shifts_for(plan_kind(rep.role)):
+        if data.shift not in shifts_for(plan_kind(rep.role), (await _split_of(db, rep, d))[0]):
             raise HTTPException(status_code=422, detail="فترة غير معروفة")
         item.shift = data.shift
     if data.note is not None:

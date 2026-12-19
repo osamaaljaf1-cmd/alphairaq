@@ -41,8 +41,8 @@ REASONS = ("collection", "at_risk", "reorder", "linked", "overdue", "cycle", "po
 PRIORITY = {"collection": 1, "at_risk": 2, "reorder": 3, "linked": 3, "overdue": 4, "cycle": 5, "postponed": 2, "replacement": 2, "manual": 6, "alert": 2, "objective": 2}
 
 
-def shifts_for(kind: str) -> tuple:
-    return ("day",) if kind == "sales" else ("morning", "evening")
+def shifts_for(kind: str, split: Optional[dict] = None) -> tuple:
+    return ("day",) if kind == "sales" and not split else ("morning", "evening")
 
 
 async def daily_target(db: AsyncSession, rep_id: int, settings: dict) -> int:
@@ -55,7 +55,11 @@ def backup_count(settings: dict, target: int) -> int:
     return int(round(target * settings["backup_pct"] / 100))
 
 
-def capacity(settings: dict, kind: str, target: Optional[int] = None) -> Dict[str, dict]:
+def capacity(settings: dict, kind: str, target: Optional[int] = None, split: Optional[dict] = None) -> Dict[str, dict]:
+    """The calls each shift of the day should hold. A sales day is one list ("day"), or a morning and
+    an evening of their own numbers when the rep's day is split (services/shift_split.py)."""
+    if kind == "sales" and split:
+        return {s: {"min": split[s]["visits"], "max": split[s]["visits"]} for s in ("morning", "evening")}
     if kind == "sales":
         t = target or int(settings["daily_visits"])
         return {"day": {"min": t, "max": t}}

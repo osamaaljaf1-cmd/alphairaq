@@ -7,6 +7,7 @@ medical rep (scientific) plans doctors, with the pharmacies each doctor works wi
 
 A rep works on his own plan; a manager reads and approves his team's (rep_id); other roles with
 the page read anyone's. See services/cycle_plan.py and services/customer_classification.py."""
+import json
 import logging
 from datetime import date, datetime, timedelta, timezone
 from typing import Dict, Optional
@@ -37,6 +38,8 @@ from services.customer_classification import classify, pharmacy_auto
 from services.cycle_day import daily_target, month_adherence
 from services.permission_check import has_permission
 from services.cycle_plan import customer_types, doctor_links, get_settings, territory_card, territory_summaries
+from services.shift_split import SHIFTS, describe, parse_day, rep_splits, save_rep_split
+from services.shift_split import total as split_total, validate as validate_split
 
 logger = logging.getLogger(__name__)
 
@@ -212,7 +215,7 @@ async def cycle_overview(
                    "done_visits": tot("done_visits"), "collections_due": tot("collections_due"),
                    "overdue_amount": round(tot("overdue_amount"), 2)},
         "adherence": adh,  # the month's daily call plans: planned calls kept
-        "daily_target": await daily_target(db, rep.id, settings) if kind == "sales" else None,
+        "daily_target": await _target_of(db, rep.id, settings) if kind == "sales" else None,
         "settings": settings,
     }
 
@@ -255,8 +258,18 @@ async def _week_out(db: AsyncSession, w: Optional[Cycle_weeks], rep: Representat
     if w is not None:
         rows = (await db.execute(select(Cycle_week_days).where(Cycle_week_days.week_id == w.id).order_by(Cycle_week_days.plan_date))).scalars().all()
         names = dict((await db.execute(select(Areas.id, Areas.name).where(Areas.id.in_({d.area_id for d in rows} or {-1})))).all())
-        days = [{"plan_date": d.plan_date, "area_id": d.area_id, "area_name": names.get(d.area_id), "note": d.note} for d in rows]
+        own = {d.plan_date: parse_day(d.shift_split) for d in rows}
+        ids = {p[s]["area_id"] for p in own.values() if p and not p.get("none") for s in SHIFTS if p[s]["area_id"]}
+        names.update(dict((await db.execute(select(Areas.id, Areas.name).where(Areas.id.in_(ids or {-1})))).all()))
+        days = [{"plan_date": d.plan_date, "area_id": d.area_id, "area_name": names.get(d.area_id), "note": d.note,
+                 "shift_split": (own[d.plan_date] if own[d.plan_date].get("none") else describe(own[d.plan_date], names)) if own[d.plan_date] else None}
+                for d in rows]
+    rule = (await rep_splits(db, [rep.id])).get(rep.id) if plan_kind(rep.role) == "sales" else None
+    if rule:
+        rule = describe(rule, dict((await db.execute(select(Areas.id, Areas.name).where(Areas.id.in_(
+            {rule[s]["area_id"] for s in SHIFTS if rule[s]["area_id"]} or {-1})))).all()))
     return {
+        "plan_kind": plan_kind(rep.role), "rep_split": rule,
         "id": w.id if w else None, "representative_id": rep.id, "rep_name": rep.name, "week_start": week_start,
         "status": w.status if w else "draft", "days": days,
         "submitted_at": w.submitted_at if w else None, "decided_at": w.decided_at if w else None,
@@ -528,13 +541,103 @@ async def remove_doctor_link(doctor_id: int, pharmacy_id: int, db: AsyncSession 
 
 # ---------------------------------------------------------------- daily visits per rep (his profile)
 
+async def _target_of(db: AsyncSession, rep_id: int, settings: dict) -> int:
+    """A sales rep's calls a day: the sum of his shifts when his day is split, else his daily visits."""
+    rule = (await rep_splits(db, [rep_id])).get(rep_id)
+    return split_total(rule) if rule else await daily_target(db, rep_id, settings)
+
+
+class WeekSplitRequest(BaseModel):
+    plan_date: str
+    rep_id: Optional[int] = None
+    mode: str  # rep: follow the rep's split | custom: this day's own split | none: one list
+    split: Optional[dict] = None
+
+
+@router.put("/weeks/{week_start}/split")
+async def set_week_split(week_start: str, data: WeekSplitRequest, db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
+    """A manager (or the admin) changes the morning/evening split of one day of a sales rep: its own
+    split, the whole day one list, or back to the rep's standing split. The day needs its area first."""
+    ws = _saturday(week_start)
+    d = _day(data.plan_date)
+    if not 0 <= (d - ws).days < WORK_DAYS:
+        raise HTTPException(status_code=422, detail="اليوم خارج هذا الأسبوع")
+    role = await require_view_any(db, current_user, (PAGE,))
+    if role not in ("manager", "admin", None):
+        raise HTTPException(status_code=403, detail="تقسيم اليوم يحدده المدير")
+    rep = await _target_rep(db, current_user, data.rep_id)
+    if plan_kind(rep.role) != "sales":
+        raise HTTPException(status_code=422, detail="التقسيم لمندوب المبيعات")
+    if d < _today():
+        raise HTTPException(status_code=422, detail="هذا اليوم فات — يتغير من اليوم وطالع")
+    w = await _week(db, rep.id, ws.isoformat())
+    row = None if w is None else (await db.execute(select(Cycle_week_days).where(
+        Cycle_week_days.week_id == w.id, Cycle_week_days.plan_date == d.isoformat()))).scalars().first()
+    if row is None:
+        raise HTTPException(status_code=422, detail="حدّد منطقة هذا اليوم أولاً")
+    if data.mode == "rep":
+        row.shift_split = None
+    elif data.mode == "none":
+        row.shift_split = json.dumps({"none": True})
+    elif data.mode == "custom":
+        try:
+            split = validate_split(data.split or {})
+        except ValueError as e:
+            raise HTTPException(status_code=422, detail=str(e))
+        allowed = {a for g in (await _area_ids_of(db, rep)).values() for a in g["area_ids"]}
+        if any(split[s]["area_id"] not in allowed for s in SHIFTS if split[s]["area_id"]):
+            raise HTTPException(status_code=422, detail="المنطقة ليست من مناطق المندوب")
+        row.shift_split = json.dumps(split)
+    else:
+        raise HTTPException(status_code=422, detail="اختيار غير معروف")
+    row.note = f"غيّر التقسيم {await _display_name(db, current_user.id) or 'المدير'}"
+    await db.commit()
+    return await _week_out(db, w, rep, ws.isoformat())
+
+
 @router.get("/rep-targets")
 async def get_rep_targets(db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
     """Each rep's daily visits as set in his profile (missing = the default), and the default."""
     await require_view_any(db, current_user, ("admin_users", PAGE))
     settings = await get_settings(db)
     rows = dict((await db.execute(select(Rep_daily_targets.representative_id, Rep_daily_targets.daily_visits))).all())
-    return {"default": int(settings["daily_visits"]), "range": list(DAILY_VISITS_RANGE), "targets": {str(k): v for k, v in rows.items()}}
+    splits = await rep_splits(db)
+    return {"default": int(settings["daily_visits"]), "range": list(DAILY_VISITS_RANGE), "targets": {str(k): v for k, v in rows.items()},
+            "splits": {str(k): v for k, v in splits.items()}}
+
+
+class RepSplitRequest(BaseModel):
+    split: Optional[dict] = None  # None: the day is one list again
+
+
+@router.put("/rep-split/{rep_id}")
+async def set_rep_split(rep_id: int, data: RepSplitRequest, db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
+    """A sales rep's standing morning/evening split (e.g. warehouses in the morning, pharmacies in the
+    evening): set from his profile by whoever may set his daily visits."""
+    role = await require_view_any(db, current_user, ("admin_users", PAGE))
+    if role in REP_ROLES:
+        raise HTTPException(status_code=403, detail="التقسيم يحدده المدير")
+    if role not in (None, "admin") and not await has_permission(db, role, "admin_users", "edit"):
+        team = await _team_ids(db, current_user) if role == "manager" else []
+        if team is not None and rep_id not in team:
+            raise HTTPException(status_code=403, detail="التقسيم يحدده المدير أو من يعدّل الفريق")
+    rep = await db.get(Representatives, rep_id)
+    if rep is None:
+        raise HTTPException(status_code=404, detail="المندوب غير موجود")
+    if plan_kind(rep.role) != "sales":
+        raise HTTPException(status_code=422, detail="التقسيم لمندوب المبيعات")
+    split = None
+    if data.split is not None:
+        try:
+            split = validate_split(data.split)
+        except ValueError as e:
+            raise HTTPException(status_code=422, detail=str(e))
+        allowed = {a for g in (await _area_ids_of(db, rep)).values() for a in g["area_ids"]}
+        if any(split[s]["area_id"] not in allowed for s in SHIFTS if split[s]["area_id"]):
+            raise HTTPException(status_code=422, detail="المنطقة ليست من مناطق المندوب")
+    await save_rep_split(db, rep_id, split, current_user.id, _now())
+    await db.commit()
+    return {"representative_id": rep_id, "split": split}
 
 
 class RepTargetRequest(BaseModel):

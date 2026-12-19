@@ -439,13 +439,17 @@ async def advisor(db: AsyncSession, year: int, month: int, rep_ids: Optional[Ite
     for row in await closed_rows(db, None, [r.id for r in reps]):
         if row.month < month_key(year, month) and row.status not in ("insufficient", "excluded"):
             history.setdefault(row.representative_id, []).append(row_card(row))
+    from services.shift_split import rep_splits, total as split_total
+
+    splits = await rep_splits(db, [r.id for r in reps])
     out = []
     for r in reps:
         c = cards[r.id]
         field_in = c["inputs"].get("field", {})
         tiers = field_in.get("by_tier", {})
         reach = lambda t: (round(tiers[t]["visited"] / tiers[t]["accounts"] * 100, 1) if tiers.get(t, {}).get("accounts") else None)  # noqa: E731
-        target_day = await daily_target(db, r.id, cyc)
+        rule = splits.get(r.id)  # a split day (morning / evening) is the sum of its shifts
+        target_day = split_total(rule) if rule else await daily_target(db, r.id, cyc)
         visits = c["inputs"].get("integrity", {}).get("visits", 0)
         nr = await _no_result(db, r, start, end, int(rsettings["no_result_days"]))
         hist = history.get(r.id, [])[:3]
