@@ -48,8 +48,10 @@ class Cycle_week_days(Base):
     plan_date = Column(String, nullable=False)  # YYYY-MM-DD
     area_id = Column(Integer, nullable=False)
     note = Column(String, nullable=True)
-    # a manager's morning/evening split for this day only (JSON, services/shift_split.py), or
-    # {"none": true}: the whole day one list; empty = the rep's standing split, if any
+    # a rep who works two shifts (Rep_shift_splits): area_id is the morning's, this the evening's
+    # (empty = the morning's)
+    evening_area_id = Column(Integer, nullable=True)
+    # unused (an earlier per-day split; the column stays in the database)
     shift_split = Column(String, nullable=True)
 
 
@@ -109,10 +111,10 @@ class Rep_daily_targets(Base):
 
 
 class Rep_shift_splits(Base):
-    """A sales rep whose day is split in two: the morning at one kind of customer (and area), the
-    evening at another, e.g. warehouses in the morning and pharmacies in the evening, each with its
-    number of calls (their sum is his day). Set by the manager in the rep's profile; one day can be
-    changed in the weekly plan (Cycle_week_days.shift_split). A missing area = the day's area."""
+    """A sales rep who works two shifts a day, morning and evening, each with its number of calls
+    (their sum is his day) and optionally its kind of customer, e.g. warehouses in the morning and
+    pharmacies in the evening. Ticked by the manager in the rep's profile; each day of the weekly
+    plan then gets a morning area and an evening area. The *_area_id columns are unused."""
     __tablename__ = "rep_shift_splits"
     __table_args__ = {"extend_existing": True}
 

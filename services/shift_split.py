@@ -1,11 +1,11 @@
-"""A sales rep's day split in two shifts (Cycle Plan): the morning at one kind of customer and area,
-the evening at another, e.g. warehouses (مذاخر) in the morning and pharmacies in the evening, each
-with its number of calls. The manager sets the rep's standing split in his profile
-(Rep_shift_splits); one day of the weekly plan can have its own split, or none (Cycle_week_days.shift_split).
+"""A sales rep who works two shifts a day (Cycle Plan): the manager ticks it in his profile with each
+shift's number of calls and, optionally, its kind of customer (e.g. warehouses (مذاخر) in the morning,
+pharmacies in the evening) (Rep_shift_splits). Each day of his weekly plan then has two areas: the
+morning's (Cycle_week_days.area_id) and the evening's (Cycle_week_days.evening_area_id, empty = the
+morning's).
 
 A split is ``{"morning": {"type", "area_id", "visits"}, "evening": {...}}``: type warehouse |
-pharmacy | pos | all, area_id None = the day's area of the weekly plan."""
-import json
+pharmacy | pos | all. The stored split has no areas; day_split fills them in from the day."""
 from datetime import date
 from typing import Dict, Iterable, List, Optional
 
@@ -38,8 +38,7 @@ def validate(split: dict) -> dict:
             raise ValueError("اكتب عدد زيارات كل فترة")
         if not 1 <= visits <= hi:
             raise ValueError(f"زيارات الفترة من 1 إلى {hi}")
-        area = part.get("area_id")
-        out[s] = {"type": t, "area_id": int(area) if area not in (None, "") else None, "visits": visits}
+        out[s] = {"type": t, "area_id": None, "visits": visits}
     if out["morning"]["visits"] + out["evening"]["visits"] > hi:
         raise ValueError(f"مجموع زيارات اليوم لازم ما يتجاوز {hi}")
     return out
@@ -54,8 +53,8 @@ def area_ids(split: dict) -> set:
 
 
 def _from_row(r: Rep_shift_splits) -> dict:
-    return {"morning": {"type": r.morning_type, "area_id": r.morning_area_id, "visits": r.morning_visits},
-            "evening": {"type": r.evening_type, "area_id": r.evening_area_id, "visits": r.evening_visits}}
+    return {"morning": {"type": r.morning_type, "area_id": None, "visits": r.morning_visits},
+            "evening": {"type": r.evening_type, "area_id": None, "visits": r.evening_visits}}
 
 
 async def rep_splits(db: AsyncSession, rep_ids: Optional[Iterable[int]] = None) -> Dict[int, dict]:
@@ -82,35 +81,21 @@ async def save_rep_split(db: AsyncSession, rep_id: int, split: Optional[dict], u
     row.set_by, row.set_at = user_id, now
 
 
-def parse_day(raw: Optional[str]) -> Optional[dict]:
-    """A day's stored value: None (follow the rep), {"none": True}, or a split."""
-    if not raw:
-        return None
-    try:
-        v = json.loads(raw)
-    except ValueError:
-        return None
-    if isinstance(v, dict) and v.get("none"):
-        return {"none": True}
-    try:
-        return validate(v)
-    except ValueError:
-        return None
-
-
 async def day_split(db: AsyncSession, rep_id: int, d: date) -> tuple[Optional[dict], Optional[str]]:
-    """The split of the rep's day and where it comes from: ("day" = the manager changed this day,
-    "rep" = the standing split), or (None, "day") when the day was set to one list, (None, None)
-    when the rep has no split."""
-    raw = (await db.execute(
-        select(Cycle_week_days.shift_split).join(Cycle_weeks, Cycle_weeks.id == Cycle_week_days.week_id)
-        .where(Cycle_weeks.representative_id == rep_id, Cycle_week_days.plan_date == d.isoformat())
-    )).scalar()
-    own = parse_day(raw)
-    if own is not None:
-        return (None, "day") if own.get("none") else (own, "day")
+    """The rep's split with the day's two areas filled in (the morning's from the weekly plan, the
+    evening's, else the morning's), and "rep"; (None, None) when he works one shift. A day not in
+    the weekly plan keeps both areas empty."""
     rule = (await rep_splits(db, [rep_id])).get(rep_id)
-    return (rule, "rep") if rule else (None, None)
+    if not rule:
+        return None, None
+    row = (await db.execute(
+        select(Cycle_week_days.area_id, Cycle_week_days.evening_area_id).join(Cycle_weeks, Cycle_weeks.id == Cycle_week_days.week_id)
+        .where(Cycle_weeks.representative_id == rep_id, Cycle_week_days.plan_date == d.isoformat())
+    )).first()
+    if row is not None:
+        rule["morning"]["area_id"] = row[0]
+        rule["evening"]["area_id"] = row[1] or row[0]
+    return rule, "rep"
 
 
 def type_fits(split_type: str, customer_type: Optional[str]) -> bool:

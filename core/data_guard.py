@@ -249,7 +249,7 @@ _NEW_COLUMNS = {
     "coaching_visits": ["doctor_id"],  # a double visit at a doctor (pharmacy_id 0)
     "call_objections": ["slide_id"],  # the slide on screen when the doctor objected
     "call_samples": ["lot_id"],  # the lot out of the rep's sample stock
-    "cycle_week_days": ["shift_split"],  # a manager's morning/evening split of one day (JSON text)
+    "cycle_week_days": ["shift_split", "evening_area_id"],  # shift_split unused; evening_area_id: a two-shift rep's evening area
 }
 
 
