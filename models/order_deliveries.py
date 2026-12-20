@@ -1,5 +1,6 @@
 from core.database import Base
 from sqlalchemy import Column, DateTime, Float, Integer, String, Text, func
+from sqlalchemy.orm import deferred
 
 
 class OrderDeliveries(Base):
@@ -17,7 +18,9 @@ class OrderDeliveries(Base):
     outcome = Column(String, nullable=False)  # delivered | refused
     reason = Column(String, nullable=True)  # why the customer refused
     notes = Column(Text, nullable=True)
-    photo = Column(Text, nullable=True)  # the receipt photo (data URL, compressed by the app)
+    # the receipt photo (data URL, compressed by the app). Deferred: a few hundred KB each, so it is
+    # read only where asked for (undefer) — whole-row reads of it used up Neon's network transfer
+    photo = deferred(Column(Text, nullable=True))
     thumb = Column(Text, nullable=True)  # a small version for lists
     order_amount = Column(Float, nullable=True)
     recorded_by = Column(String, nullable=False)  # user id

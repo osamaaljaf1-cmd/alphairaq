@@ -18,6 +18,7 @@ from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 from sqlalchemy import func, select, update
+from sqlalchemy.orm import undefer
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.database import get_db
@@ -330,7 +331,14 @@ async def customer_deliveries(
     await ensure_tables(db)
     rows = (
         await db.execute(
-            select(OrderDeliveries, Orders.total_amount, Orders.created_at, DeliveryInvoices.invoice_number)
+            # the photo itself is not read: a few hundred KB each, pulled out of Neon for every row
+            # it cost the database's monthly network transfer; only whether there is one
+            select(
+                OrderDeliveries.order_id, OrderDeliveries.outcome, OrderDeliveries.reason, OrderDeliveries.notes,
+                OrderDeliveries.thumb, OrderDeliveries.photo.isnot(None).label("has_photo"),
+                OrderDeliveries.recorded_by_name, OrderDeliveries.recorded_at,
+                Orders.total_amount, DeliveryInvoices.invoice_number,
+            )
             .join(Orders, Orders.id == OrderDeliveries.order_id)
             .outerjoin(DeliveryInvoices, DeliveryInvoices.order_id == OrderDeliveries.order_id)
             .where(OrderDeliveries.pharmacy_id == pharmacy_id)
@@ -345,13 +353,13 @@ async def customer_deliveries(
             "reason": d.reason,
             "notes": d.notes,
             "thumb": d.thumb,
-            "has_photo": bool(d.photo),
-            "amount": total,
+            "has_photo": bool(d.has_photo),
+            "amount": d.total_amount,
             "recorded_by_name": d.recorded_by_name,
             "recorded_at": d.recorded_at.isoformat() if d.recorded_at else None,
-            "invoice_number": inv,
+            "invoice_number": d.invoice_number,
         }
-        for d, total, _, inv in rows
+        for d in rows
     ]
 
 
@@ -414,11 +422,16 @@ async def month_records(
     local = timezone(timedelta(hours=3))
     today = datetime.now(local).date()
     month_start = datetime.combine(date(today.year, today.month, 1), time.min, tzinfo=local).astimezone(timezone.utc)
-    query = select(OrderDeliveries).where(OrderDeliveries.recorded_at >= month_start)
+    # only the columns the card needs: selecting the whole row read every photo of the month out of
+    # Neon on each dashboard load (the database's monthly network transfer ran out)
+    query = select(
+        OrderDeliveries.order_id, OrderDeliveries.outcome, OrderDeliveries.reason, OrderDeliveries.order_amount,
+        OrderDeliveries.pharmacy_id, OrderDeliveries.representative_id, OrderDeliveries.recorded_at,
+    ).where(OrderDeliveries.recorded_at >= month_start)
     scope = await get_customer_scope(db, current_user)
     if not scope.unrestricted:
         query = query.where(OrderDeliveries.representative_id.in_(scope.rep_ids or [-1]))
-    rows = (await db.execute(query.order_by(OrderDeliveries.id.desc()))).scalars().all()
+    rows = (await db.execute(query.order_by(OrderDeliveries.id.desc()))).all()
     return [
         {
             "order_id": d.order_id,
@@ -558,13 +571,16 @@ async def set_invoice_number(
     return {"order_id": order_id, "invoice_number": number}
 
 
-async def _visible_record(db: AsyncSession, current_user: UserResponse, order_id: int) -> OrderDeliveries:
+async def _visible_record(db: AsyncSession, current_user: UserResponse, order_id: int, with_photo: bool = False) -> OrderDeliveries:
     await require_permission(db, current_user, "orders", "view")
     await ensure_tables(db)
     order = await _load_order(db, order_id)
     if not await _order_visible(db, current_user, order):
         raise HTTPException(status_code=403, detail="هذا الطلب خارج نطاق صلاحياتك")
-    record = (await db.execute(select(OrderDeliveries).where(OrderDeliveries.order_id == order_id))).scalar_one_or_none()
+    query = select(OrderDeliveries).where(OrderDeliveries.order_id == order_id)
+    if with_photo:
+        query = query.options(undefer(OrderDeliveries.photo))
+    record = (await db.execute(query)).scalar_one_or_none()
     if record is None:
         raise HTTPException(status_code=404, detail="لا يوجد سجل توصيل لهذا الطلب")
     return record
@@ -578,13 +594,14 @@ async def get_delivery(
 ):
     d = await _visible_record(db, current_user, order_id)
     inv = (await db.execute(select(DeliveryInvoices.invoice_number).where(DeliveryInvoices.order_id == order_id))).scalar_one_or_none()
+    has_photo = (await db.execute(select(OrderDeliveries.photo.isnot(None)).where(OrderDeliveries.order_id == order_id))).scalar()
     return {
         "order_id": d.order_id,
         "invoice_number": inv,
         "outcome": d.outcome,
         "reason": d.reason,
         "notes": d.notes,
-        "has_photo": bool(d.photo),
+        "has_photo": bool(has_photo),
         "recorded_by_name": d.recorded_by_name,
         "recorded_at": d.recorded_at.isoformat() if d.recorded_at else None,
     }
@@ -596,7 +613,7 @@ async def get_delivery_photo(
     db: AsyncSession = Depends(get_db),
     current_user: UserResponse = Depends(get_current_user),
 ):
-    d = await _visible_record(db, current_user, order_id)
+    d = await _visible_record(db, current_user, order_id, with_photo=True)
     if not d.photo:
         raise HTTPException(status_code=404, detail="لا توجد صورة")
     return {"order_id": d.order_id, "photo": d.photo}
