@@ -1,5 +1,6 @@
 import json
 import logging
+import uuid
 from typing import List, Optional
 
 
@@ -36,6 +37,20 @@ async def _guard_role(db: AsyncSession, current_user: UserResponse, new_role: Op
     if new_role is None:
         return
     if new_role == "admin" or (existing_role is not None and new_role != existing_role):
+        await require_admin(db, current_user, strict=True)
+
+
+def _unlinked_user_id() -> str:
+    """A team member added from this page has no account yet. The row used to get the id of whoever
+    added it, and since an account's role is read from its representatives row, adding a rep could
+    turn the person who added him into a rep. Now it gets an id no account has; an account is made
+    (and linked) from user management."""
+    return f"rep-{uuid.uuid4().hex}"
+
+
+async def _guard_admin_row(db: AsyncSession, current_user: UserResponse, existing) -> None:
+    """Anyone with edit on the page edits the team; an administrator's row is for administrators."""
+    if existing is not None and existing.role == "admin":
         await require_admin(db, current_user, strict=True)
 
 
@@ -225,7 +240,7 @@ async def create_representatives(
     await _guard_role(db, current_user, data.role)
     service = RepresentativesService(db)
     try:
-        result = await service.create(data.model_dump(), user_id=str(current_user.id))
+        result = await service.create(data.model_dump(), user_id=_unlinked_user_id())
         if not result:
             raise HTTPException(status_code=400, detail="Failed to create representatives")
 
@@ -256,7 +271,7 @@ async def create_representativess_batch(
 
     try:
         for item_data in request.items:
-            result = await service.create(item_data.model_dump(), user_id=str(current_user.id))
+            result = await service.create(item_data.model_dump(), user_id=_unlinked_user_id())
             if result:
                 results.append(result)
 
@@ -278,7 +293,6 @@ async def update_representativess_batch(
     logger.debug(f"Batch updating {len(request.items)} representativess")
 
     await _guard(db, current_user, "edit")
-    scope_user_id = await _scope_user_id(db, current_user)
     service = RepresentativesService(db)
     results = []
 
@@ -286,9 +300,10 @@ async def update_representativess_batch(
         for item in request.items:
             # Only include non-None values for partial updates
             update_dict = {k: v for k, v in item.updates.model_dump().items() if v is not None}
-            existing = await service.get_by_id(item.id, user_id=scope_user_id)
+            existing = await service.get_by_id(item.id)
+            await _guard_admin_row(db, current_user, existing)
             await _guard_role(db, current_user, update_dict.get("role"), existing.role if existing else None)
-            result = await service.update(item.id, update_dict, user_id=scope_user_id)
+            result = await service.update(item.id, update_dict)
             if result:
                 results.append(result)
 
@@ -317,10 +332,10 @@ async def update_representatives(
         # Only include non-None values for partial updates
         update_dict = {k: v for k, v in data.model_dump().items() if v is not None}
         await _guard(db, current_user, "edit")
-        scope_user_id = await _scope_user_id(db, current_user)
-        existing = await service.get_by_id(id, user_id=scope_user_id)
+        existing = await service.get_by_id(id)
+        await _guard_admin_row(db, current_user, existing)
         await _guard_role(db, current_user, update_dict.get("role"), existing.role if existing else None)
-        result = await service.update(id, update_dict, user_id=scope_user_id)
+        result = await service.update(id, update_dict)
         if not result:
             logger.warning(f"Representatives with id {id} not found for update")
             raise HTTPException(status_code=404, detail="Representatives not found")
