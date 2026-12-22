@@ -22,7 +22,9 @@ logger = logging.getLogger(__name__)
 # to PUT {"role": "admin"} on their own row (or create / delete rows) and become an administrator.
 # Now: the page permission of the people-management page is required, and giving the admin role (or
 # changing anybody's role) is for administrators only.
-_PAGE = "admin_users"
+# The page «المندوبون والفريق» has its own row in the permissions matrix (it used to ride on
+# "admin_users"); it starts with each role's rights on admin_users (routers/migrate._INHERIT_FROM).
+_PAGE = "representatives"
 
 
 async def _guard(db: AsyncSession, current_user: UserResponse, action: str) -> None:

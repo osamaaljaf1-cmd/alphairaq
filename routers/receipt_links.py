@@ -3,6 +3,8 @@
 Two routes:
 - POST /api/v1/debts/payments/{id}/receipt-link  (logged in) creates / returns the
   random token of a payment's receipt and records which print template it uses.
+- POST /api/v1/debts/payments/{id}/prints        (logged in) records one print of the receipt;
+  GET  /api/v1/debts/payments/{id}/prints        how many times it was printed, by whom, when.
 - GET  /api/v1/public/receipts/{token}           (public, read-only) returns what is
   printed on the receipt — customer, invoices, amounts, the customer-facing note —
   and nothing internal: no internal note, no representative, no ids besides the
@@ -17,15 +19,17 @@ from typing import Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.database import get_db
 from dependencies.auth import get_current_user
+from models.app_users import App_users
 from models.debts import Debts
 from models.payment_details import PaymentDetails
 from models.payment_receipt_links import PaymentReceiptLinks
 from models.payment_receipt_notes import PaymentReceiptNotes
+from models.payment_receipt_prints import PaymentReceiptPrints
 from models.payments import Payments
 from schemas.auth import UserResponse
 from services.area_scope import get_customer_scope, get_scoped_pharmacy_names
@@ -140,6 +144,125 @@ async def create_receipt_link(
         link.template_id = template_id
     await db.commit()
     return ReceiptLinkResponse(token=link.token)
+
+
+# ---------- how many times a receipt was printed ----------
+
+_prints_table_ready = False
+
+
+async def ensure_prints_table(db: AsyncSession) -> None:
+    """Create the prints table on first use (idempotent); never touches payments."""
+    global _prints_table_ready
+    if _prints_table_ready:
+        return
+    conn = await db.connection()
+    await conn.run_sync(lambda c: PaymentReceiptPrints.__table__.create(c, checkfirst=True))
+    await db.commit()
+    _prints_table_ready = True
+
+
+async def print_counts(db: AsyncSession, payment_ids: List[int]) -> Dict[int, int]:
+    """{payment id: times its receipt was printed} for the payments given."""
+    if not payment_ids:
+        return {}
+    await ensure_prints_table(db)
+    rows = await db.execute(
+        select(PaymentReceiptPrints.payment_id, func.count(PaymentReceiptPrints.id))
+        .where(PaymentReceiptPrints.payment_id.in_(payment_ids))
+        .group_by(PaymentReceiptPrints.payment_id)
+    )
+    return {pid: n for pid, n in rows.all()}
+
+
+_METHODS = {"normal", "thermal", "rawbt", "share"}
+
+
+class PrintRequest(BaseModel):
+    method: Optional[str] = None
+
+
+class PrintEntry(BaseModel):
+    printed_by_name: Optional[str] = None
+    method: Optional[str] = None
+    printed_at: Optional[str] = None
+
+
+class PrintsResponse(BaseModel):
+    count: int
+    prints: List[PrintEntry]  # newest first (at most 50)
+
+
+async def _visible_payment(db: AsyncSession, current_user: UserResponse, payment_id: int) -> Payments:
+    payment = (await db.execute(select(Payments).where(Payments.id == payment_id))).scalar_one_or_none()
+    if not payment:
+        raise HTTPException(status_code=404, detail="الدفعة غير موجودة")
+    scope = await get_customer_scope(db, current_user)
+    names = await get_scoped_pharmacy_names(db, scope)
+    if names is not None and normalize_name(payment.customer_name) not in names:
+        raise HTTPException(status_code=403, detail="هذا الزبون خارج نطاق صلاحياتك")
+    return payment
+
+
+async def _prints(db: AsyncSession, payment_id: int) -> PrintsResponse:
+    count = (await db.execute(
+        select(func.count(PaymentReceiptPrints.id)).where(PaymentReceiptPrints.payment_id == payment_id)
+    )).scalar() or 0
+    rows = (await db.execute(
+        select(PaymentReceiptPrints)
+        .where(PaymentReceiptPrints.payment_id == payment_id)
+        .order_by(PaymentReceiptPrints.id.desc())
+        .limit(50)
+    )).scalars().all()
+    return PrintsResponse(
+        count=count,
+        prints=[
+            PrintEntry(
+                printed_by_name=r.printed_by_name,
+                method=r.method,
+                printed_at=r.printed_at.isoformat() if r.printed_at else None,
+            )
+            for r in rows
+        ],
+    )
+
+
+@router.get("/debts/payments/{payment_id}/prints", response_model=PrintsResponse)
+async def get_receipt_prints(
+    payment_id: int,
+    db: AsyncSession = Depends(get_db),
+    current_user: UserResponse = Depends(get_current_user),
+):
+    """How many times the payment's receipt was printed, and by whom."""
+    await _visible_payment(db, current_user, payment_id)
+    await ensure_prints_table(db)
+    return await _prints(db, payment_id)
+
+
+@router.post("/debts/payments/{payment_id}/prints", response_model=PrintsResponse)
+async def record_receipt_print(
+    payment_id: int,
+    data: PrintRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: UserResponse = Depends(get_current_user),
+):
+    """Records one print of the receipt (by whoever may see the payment). A canceled
+    payment's receipt is not printed."""
+    payment = await _visible_payment(db, current_user, payment_id)
+    if payment.status == "canceled":
+        raise HTTPException(status_code=400, detail="الدفعة ملغاة — ما ينطبع وصلها")
+    await ensure_prints_table(db)
+    name = (await db.execute(
+        select(App_users.name).where(App_users.user_id == str(current_user.id)).order_by(App_users.id)
+    )).scalars().first()
+    db.add(PaymentReceiptPrints(
+        payment_id=payment_id,
+        printed_by=str(current_user.id),
+        printed_by_name=(name or "").strip() or current_user.name or str(current_user.id),
+        method=data.method if data.method in _METHODS else None,
+    ))
+    await db.commit()
+    return await _prints(db, payment_id)
 
 
 @router.get("/public/receipts/{token}", response_model=PublicReceipt)

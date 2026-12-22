@@ -556,10 +556,15 @@ async def _target_of(db: AsyncSession, rep_id: int, settings: dict) -> int:
     return split_total(rule) if rule else await daily_target(db, rep_id, settings)
 
 
+async def _can_edit_team(db: AsyncSession, role: str) -> bool:
+    """Edits the team from the reps page (its own page in the matrix) or from user management."""
+    return await has_permission(db, role, "representatives", "edit") or await has_permission(db, role, "admin_users", "edit")
+
+
 @router.get("/rep-targets")
 async def get_rep_targets(db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
     """Each rep's daily visits as set in his profile (missing = the default), and the default."""
-    await require_view_any(db, current_user, ("admin_users", PAGE))
+    await require_view_any(db, current_user, ("admin_users", "representatives", PAGE))
     settings = await get_settings(db)
     rows = dict((await db.execute(select(Rep_daily_targets.representative_id, Rep_daily_targets.daily_visits))).all())
     splits = await rep_splits(db)
@@ -576,10 +581,10 @@ async def set_rep_split(rep_id: int, data: RepSplitRequest, db: AsyncSession = D
     """A sales rep who works two shifts: each shift's calls and kind of customer (e.g. warehouses in
     the morning, pharmacies in the evening), set from his profile by whoever may set his daily visits.
     Each day's two areas are set in his weekly plan."""
-    role = await require_view_any(db, current_user, ("admin_users", PAGE))
+    role = await require_view_any(db, current_user, ("admin_users", "representatives", PAGE))
     if role in REP_ROLES:
         raise HTTPException(status_code=403, detail="التقسيم يحدده المدير")
-    if role not in (None, "admin") and not await has_permission(db, role, "admin_users", "edit"):
+    if role not in (None, "admin") and not await _can_edit_team(db, role):
         team = await _team_ids(db, current_user) if role == "manager" else []
         if team is not None and rep_id not in team:
             raise HTTPException(status_code=403, detail="التقسيم يحدده المدير أو من يعدّل الفريق")
@@ -606,8 +611,8 @@ class RepTargetRequest(BaseModel):
 @router.put("/rep-targets/{rep_id}")
 async def set_rep_target(rep_id: int, data: RepTargetRequest, db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
     """Set from the rep's profile: by whoever may edit the team (admin_users), or his manager."""
-    role = await require_view_any(db, current_user, ("admin_users", PAGE))
-    if role not in (None, "admin") and not await has_permission(db, role, "admin_users", "edit"):
+    role = await require_view_any(db, current_user, ("admin_users", "representatives", PAGE))
+    if role not in (None, "admin") and not await _can_edit_team(db, role):
         team = await _team_ids(db, current_user) if role == "manager" else []
         if team is not None and rep_id not in team:
             raise HTTPException(status_code=403, detail="عدد الزيارات يحدده المدير أو من يعدّل الفريق")

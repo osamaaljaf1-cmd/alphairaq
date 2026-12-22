@@ -112,6 +112,7 @@ class PaymentResponse(BaseModel):
     handed_over_by: Optional[str] = None
     applied_invoices: List[str] = []
     images_count: int = 0  # the photos attached (the payment_images rows + the older single receipt photo)
+    print_count: int = 0  # times the receipt was printed (payment_receipt_prints)
 
     class Config:
         from_attributes = True
@@ -1075,6 +1076,11 @@ async def list_payments(
         counts = await _images_count(db, [p.id for p in items])
         for p in items:
             p.images_count = counts.get(p.id, 0) + (1 if p.receipt_image else 0)  # + the older single photo
+        from routers.receipt_links import print_counts
+
+        printed = await print_counts(db, [p.id for p in items])
+        for p in items:
+            p.print_count = printed.get(p.id, 0)
 
     return {"items": items, "total": total, "skip": skip, "limit": limit}
 
