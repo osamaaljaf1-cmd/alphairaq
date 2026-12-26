@@ -3,8 +3,8 @@
 An inactive customer (is_active False) leaves the customers list, the pickers of new orders / visits /
 agreements, the visit plans, the campaigns and the alerts; everything already recorded with it (orders,
 visits, invoices, payments, reports) stays. Who deactivates, with a mandatory reason:
-  pharmacy: admin, manager, accounting, rep, sales      doctor: admin, manager, rep, scientific
-(each within the customers they see). Reactivation: admin and manager.
+  pharmacy: admin, manager, accounting, printing, rep, sales      doctor: admin, manager, rep, scientific
+(each within the customers they see). Reactivation: admin, manager, accounting, printing.
 Every deactivation / reactivation is in the change log (core/data_guard.py: deactivate / reactivate).
 Rows from before the column existed have is_active NULL = active.
 """
@@ -54,10 +54,10 @@ LEGACY_REASON = "legacy_blocked"
 REASON_LABELS = {**REASONS["pharmacy"], **REASONS["doctor"], LEGACY_REASON: "محظورة سابقاً"}
 
 DEACTIVATE_ROLES = {
-    "pharmacy": {"admin", "manager", "accounting", "rep", "sales"},
+    "pharmacy": {"admin", "manager", "accounting", "printing", "rep", "sales"},
     "doctor": {"admin", "manager", "rep", "scientific"},
 }
-REACTIVATE_ROLES = {"admin", "manager"}
+REACTIVATE_ROLES = {"admin", "manager", "accounting", "printing"}  # accounting + printing: the owner's ask 2026-12-27
 
 
 class StatusError(Exception):

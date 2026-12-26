@@ -74,7 +74,7 @@ async def reactivate(
 ):
     role = await resolve_user_role(db, current_user)
     if not cs.can_reactivate(role):
-        raise HTTPException(status_code=403, detail="إعادة التفعيل للمسؤول والمدير فقط")
+        raise HTTPException(status_code=403, detail="إعادة التفعيل للمسؤول والمدير والحسابات والطابعة فقط")
     obj = await _load(db, kind, id)
     try:
         cs.check_scope(kind, obj, await get_customer_scope(db, current_user))
