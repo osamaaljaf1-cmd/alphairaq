@@ -2,7 +2,7 @@
 visit forms (on save), the managers' report and the scorecard's integrity axis.
 
 A visit is flagged (doubtful) when:
-  * out_of_range  - it was saved more than the radius (scorecard setting gps_radius_m, 150 m by
+  * out_of_range  - it was saved more than the radius (scorecard setting gps_radius_m, 100 m by
                     default, per rep) from the customer's CONFIRMED location;
   * no_location   - it carries no GPS point (old visits: the forms now refuse to save without one);
   * burst         - the same rep logged more than 3 visits within 5 minutes;
@@ -31,7 +31,7 @@ from models.visit_integrity import DoctorLocations, LocationProposals, VisitChec
 VISIT_TYPES = ("pharmacy_visit", "doctor_visit")
 MAX_ACCURACY_M = 100.0  # a fix worse than this is not accepted for a visit
 TRUSTED_ACCURACY_M = 50.0  # a fix this precise may propose a customer's location
-DEFAULT_RADIUS_M = 150.0
+DEFAULT_RADIUS_M = 100.0
 BURST_COUNT = 3  # more than this many visits ...
 BURST_WINDOW_S = 300  # ... within 5 minutes
 NOTE_MIN_CHARS = 15
@@ -70,6 +70,7 @@ FLAG_LABELS = {
     "no_location": "بدون موقع",
     "burst": "أكثر من 3 زيارات خلال 5 دقايق",
     "repeated_note": "ملاحظة مكررة لعدة زبائن",
+    "short": "زيارة أقل من دقيقتين",
 }
 
 _ready = False
@@ -180,8 +181,11 @@ def _note_key(text: Optional[str]) -> Optional[str]:
     return t if len(t) >= NOTE_MIN_CHARS else None
 
 
-async def visit_flags(db: AsyncSession, start: datetime, end: datetime, user_ids: Optional[Iterable[str]] = None) -> List[dict]:
-    """Every visit of [start, end) (of these users) with its flags, the oldest first; never before RULES_FROM."""
+async def visit_flags(db: AsyncSession, start: datetime, end: datetime, user_ids: Optional[Iterable[str]] = None,
+                      with_duration: bool = False) -> List[dict]:
+    """Every visit of [start, end) (of these users) with its flags, the oldest first; never before RULES_FROM.
+    with_duration adds «short» (a pharmacy visit under 2 minutes, services/visit_outcomes.py) - shown to the
+    manager in «تحقق الزيارات», not scored by the scorecard's GPS item."""
     await ensure_tables(db)
     start = rules_start(start)
     if end is not None and (end if end.tzinfo else end.replace(tzinfo=timezone.utc)) <= start:
@@ -217,6 +221,16 @@ async def visit_flags(db: AsyncSession, start: datetime, end: datetime, user_ids
                       "distance_m": None if dist is None else round(dist), "radius_m": r,
                       "accuracy_m": chk.accuracy_m if chk else None,
                       "customer_location": "none" if spot is None else ("confirmed" if spot[2] else "unconfirmed")}
+
+    if with_duration:
+        from models.visit_outcomes import VisitOutcomes
+        from services.visit_outcomes import MIN_DURATION_S, ensure_tables as ensure_outcomes
+
+        await ensure_outcomes(db)
+        for log_id, secs in (await db.execute(select(VisitOutcomes.log_id, VisitOutcomes.duration_s).where(
+                VisitOutcomes.log_id.in_(list(rows)), VisitOutcomes.duration_s.is_not(None)))).all():
+            if secs < MIN_DURATION_S and log_id in rows:
+                rows[log_id]["flags"].append("short")
 
     by_user: Dict[str, List[dict]] = {}
     for v in sorted(rows.values(), key=lambda v: (v["timestamp"] or datetime.min.replace(tzinfo=timezone.utc), v["id"])):

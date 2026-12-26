@@ -4,7 +4,7 @@ import math
 import os
 import re
 import uuid
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import List, Optional
 
 import pandas as pd
@@ -121,6 +121,8 @@ class PaymentResponse(BaseModel):
 class ConfirmHandoverRequest(BaseModel):
     payment_ids: List[int]
     receipt_number: str  # accounting's manual receipt number written on the handover
+    # the day the cash was actually handed over, when accounting enters it later (default: now)
+    handed_over_on: Optional[date] = None
 
 
 class HandoverBatch(BaseModel):
@@ -1225,11 +1227,24 @@ async def confirm_handover(
         raise HTTPException(status_code=400, detail="يتم التسليم لكل مندوب بإيصال مستقل — حدد دفعات مندوب واحد")
 
     now = datetime.now(timezone.utc)
+    handed_at = now
+    if request.handed_over_on is not None:
+        baghdad = timezone(timedelta(hours=3))
+        today = now.astimezone(baghdad).date()
+        if request.handed_over_on > today:
+            raise HTTPException(status_code=400, detail="تاريخ التسليم ما يصير بعد اليوم")
+        earliest = min(((p.created_at if p.created_at.tzinfo else p.created_at.replace(tzinfo=timezone.utc)).astimezone(baghdad).date()
+                        for p in payments if p.created_at), default=None)
+        if earliest is not None and request.handed_over_on < earliest:
+            raise HTTPException(status_code=400, detail="تاريخ التسليم قبل تاريخ الاستحصال")
+        if request.handed_over_on < today:  # noon of that day, Baghdad time
+            handed_at = datetime(request.handed_over_on.year, request.handed_over_on.month, request.handed_over_on.day, 12,
+                           tzinfo=baghdad).astimezone(timezone.utc)
     batch_id = uuid.uuid4().hex
     confirmed_by_name = await _display_name(db, str(current_user.id))
     for p in payments:
         p.handed_over = True
-        p.handed_over_at = now
+        p.handed_over_at = handed_at
         p.handed_over_by = str(current_user.id)
         db.add(PaymentHandovers(
             payment_id=p.id,

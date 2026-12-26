@@ -45,6 +45,7 @@ class ActivityEvent(BaseModel):
     invoice_date: Optional[str] = None  # a debt: the invoice's own date (the event's date = when it was uploaded)
     remaining_amount: Optional[float] = None
     visit_type: Optional[str] = None
+    outcome_label: Optional[str] = None  # a pharmacy visit's result (services/visit_outcomes.py); none for older visits
     collection_date: Optional[date_type] = None
     # visit reports: the pharmacy the doctor was visited about and the item presented
     pharmacy_name: Optional[str] = None
@@ -238,6 +239,9 @@ async def _build_timeline(
         )
         for a in rows.scalars():
             appts.setdefault(a.log_id, []).append(AppointmentOut(date=a.collection_date, invoices=_invoice_list(a.invoices)))
+    from services.visit_outcomes import outcome_labels
+
+    labels = await outcome_labels(db, [l.id for l in logs if l.type == "pharmacy_visit"])
     for l in logs:
         is_appointment = l.visit_type == "debt_follow_up" and l.collection_date is not None
         events.append(ActivityEvent(
@@ -247,6 +251,7 @@ async def _build_timeline(
             rep_name=rep_map.get(l.rep_id),
             notes=l.details,
             visit_type=l.visit_type,
+            outcome_label=labels.get(l.id),
             collection_date=l.collection_date,
             pharmacy_name=(l.pharmacy_name or None),
             item_name=(l.item_name or None),

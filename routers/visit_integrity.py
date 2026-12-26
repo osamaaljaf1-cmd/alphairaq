@@ -67,7 +67,7 @@ async def summary(month: Optional[str] = None, rep_id: Optional[int] = None,
                   db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
     users = await _scope_users(db, current_user, rep_id)
     label, start, end = _bounds(month)
-    visits = await vi.visit_flags(db, start, end, list(users))
+    visits = await vi.visit_flags(db, start, end, list(users), with_duration=True)
     reps = {uid: {**r, "visits": 0, "flagged": 0, "reliable_pct": None, **{f: 0 for f in vi.FLAG_LABELS}, "unconfirmed_customer": 0}
             for uid, r in users.items()}
     for v in visits:
@@ -153,3 +153,50 @@ async def undo_rep_location(entry_id: int, reason: Optional[str] = Body(None, em
     p.decided_at, p.reason = datetime.now(timezone.utc), (reason or "").strip() or None
     await db.commit()
     return {"ok": True}
+
+
+# ---------- visit outcomes (services/visit_outcomes.py) ----------
+
+@router.get("/outcomes")
+async def outcomes(month: Optional[str] = None, rep_id: Optional[int] = None,
+                   db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
+    """Per rep: visit results, why there was no order, payment-promise keeping, suspicious visits."""
+    from services import visit_outcomes as vo
+
+    users = await _scope_users(db, current_user, rep_id)
+    label, start, end = _bounds(month)
+    out = await vo.report(db, start, end, users)
+    return {"month": label, "min_minutes": vo.MIN_DURATION_S // 60, "radius_m": vi.DEFAULT_RADIUS_M, **out}
+
+
+@router.get("/held-cash")
+async def held_cash(days: int = Query(3, ge=1, le=60), rep_id: Optional[int] = None,
+                    db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
+    """Cash each rep collected and has not handed to accounting for more than `days` days."""
+    from services import visit_outcomes as vo
+
+    users = await _scope_users(db, current_user, rep_id)
+    return await vo.held_cash(db, users, days)
+
+
+@router.get("/planned")
+async def planned(pharmacy_id: int, db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
+    """For the visit form: is this pharmacy in the caller's plan today? null = no plan / not a rep (no question asked)."""
+    from services import visit_outcomes as vo
+
+    return {"planned": await vo.planned_today(db, await vo.rep_of_user(db, current_user.id), pharmacy_id)}
+
+
+@router.get("/visit/{log_id}")
+async def visit_detail(log_id: int, db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
+    """The details window of a pharmacy visit: everything recorded about it. Its own rep, or anyone who may
+    view the pharmacy visits, the pharmacies or the reports (the admin always)."""
+    from models.activity_logs import Activity_logs
+    from services import visit_outcomes as vo
+
+    log = await db.get(Activity_logs, log_id)
+    if log is None or log.type != "pharmacy_visit":
+        raise HTTPException(status_code=404, detail="الزيارة غير موجودة")
+    if log.user_id != str(current_user.id):  # the window opens from the visits page, a pharmacy's history, the reports
+        await require_view_any(db, current_user, ("pharmacy_visits", "pharmacies", "reports"))
+    return await vo.visit_detail(db, log)

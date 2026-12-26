@@ -277,7 +277,7 @@ async def _integrity(db: AsyncSession, reps: List[Representatives], year: int, m
         mine = [v for v in visits if users.get(v["user_id"]) == r.id]
         pharmacy_visits = [v for v in mine if v["kind"] == "pharmacy"]
         matched = sum(1 for v in mine if not v["flags"])
-        flag_counts = {f: sum(1 for v in mine if f in v["flags"]) for f in visit_integrity.FLAG_LABELS}
+        flag_counts = {f: sum(1 for v in mine if f in v["flags"]) for f in visit_integrity.FLAG_LABELS if f != "short"}
         misses = []
         for v in reversed(mine):
             if v["flags"] and len(misses) < 20:

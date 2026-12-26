@@ -170,6 +170,7 @@ class AppointmentIn(BaseModel):
     """One collection appointment of a debt follow-up visit."""
     date: date
     invoices: List[str] = []  # the invoices it is for; none = the customer's debt as a whole
+    amount: Optional[float] = None  # the amount promised (payment promise / partial collection)
 
 
 MAX_APPOINTMENTS = 4
@@ -193,6 +194,19 @@ class PharmacyVisitRequest(BaseModel):
     shelf: Optional[List[ShelfItem]] = None  # the shelf count, when the rep took one
     # «موعد الطلبية»: the pharmacy told the rep to come back on this day for its order (smart reports)
     order_date: Optional[date] = None
+    # visit outcome (services/visit_outcomes.py) - every new visit from the form sends it
+    outcome: Optional[str] = None
+    no_order_reason: Optional[str] = None
+    no_order_note: Optional[str] = None
+    competitor_product: Optional[str] = None
+    competitor_price: Optional[float] = None
+    collection_kind: Optional[str] = None  # full | partial
+    unplanned_reason: Optional[str] = None
+    unplanned_note: Optional[str] = None
+    started_at: Optional[datetime] = None  # the phone's clock when the pharmacy was chosen
+    client_now: Optional[datetime] = None  # the phone's clock at the save (duration = client_now - started_at)
+    start_lat: Optional[float] = None
+    start_lng: Optional[float] = None
 
 
 def _no_visit_writes(log_type: Optional[str]) -> None:
@@ -287,8 +301,32 @@ async def log_pharmacy_visit(
         known = set((await db.execute(_select(Products.id).where(Products.id.in_(ids)))).scalars().all())
         if ids - known:
             raise HTTPException(status_code=422, detail="مادة غير معروفة في جرد الرف")
+    outcome_fields = None
+    if data.outcome is not None:
+        from services import visit_outcomes as vo
+
+        planned = await vo.planned_today(db, data.rep_id or await vo.rep_of_user(db, current_user.id), data.pharmacy_id)
+        try:
+            outcome_fields = vo.clean(data, planned)
+        except vo.OutcomeError as e:
+            raise HTTPException(status_code=422, detail=str(e))
+        data.visit_type = vo.VISIT_TYPE[outcome_fields["outcome"]]
+        promise = vo.needs_promise(outcome_fields["outcome"], outcome_fields["collection_kind"])
+        dated = [a for a in (data.appointments or []) if a.date]
+        if promise:
+            if not dated:
+                raise HTTPException(status_code=422, detail="حدد موعد الدفع")
+            if any(a.amount is None or a.amount <= 0 for a in dated):
+                raise HTTPException(status_code=422, detail="اكتب المبلغ الموعود لكل موعد")
+            if any(a.date < vo.today_baghdad() for a in dated):
+                raise HTTPException(status_code=422, detail="موعد الدفع لازم يكون اليوم أو بعده")
+        elif outcome_fields["outcome"] not in vo.WITH_COLLECTION:
+            data.appointments = None  # appointments belong to a collection / a promise only
+        await vo.ensure_tables(db)
+
     appointments = []
-    if data.appointments and data.visit_type == "debt_follow_up":
+    takes_appointments = data.visit_type == "debt_follow_up" or (outcome_fields is not None and outcome_fields["outcome"] in vo.WITH_COLLECTION)
+    if data.appointments and takes_appointments:
         seen_dates, seen_invoices = set(), set()
         for a in data.appointments:
             invoices = sorted({i.strip() for i in a.invoices if i and i.strip()})
@@ -298,7 +336,7 @@ async def log_pharmacy_visit(
                 raise HTTPException(status_code=422, detail="القائمة الوحدة تنحط بموعد واحد بس")
             seen_dates.add(a.date)
             seen_invoices |= set(invoices)
-            appointments.append((a.date, invoices))
+            appointments.append((a.date, invoices, a.amount if a.amount and a.amount > 0 else None))
         if len(appointments) > MAX_APPOINTMENTS:
             raise HTTPException(status_code=422, detail=f"أكثر شي {MAX_APPOINTMENTS} مواعيد بالزيارة")
         appointments.sort()
@@ -349,12 +387,19 @@ async def log_pharmacy_visit(
             import json as _json
             from models.collection_appointments import CollectionAppointments
 
-            for d, invoices in appointments:
-                db.add(CollectionAppointments(
+            made = []
+            for d, invoices, amount in appointments:
+                row = CollectionAppointments(
                     log_id=result.id, collection_date=d,
                     invoices=_json.dumps(invoices, ensure_ascii=False) if invoices else None,
-                ))
+                )
+                db.add(row)
+                made.append((row, amount))
+            await db.flush()
+            appointment_amounts = {row.id: amount for row, amount in made if amount}
             await db.commit()
+        else:
+            appointment_amounts = {}
         if data.shelf:
             from models.shelf import Shelf_counts
 
@@ -370,6 +415,16 @@ async def log_pharmacy_visit(
             await db.commit()
 
         await _check_visit(db, result, data.accuracy, response, data.propose_location)
+        if outcome_fields is not None:
+            from services import visit_outcomes as vo
+
+            try:  # the visit is saved; a failed outcome row is logged, never loses the visit
+                await vo.save(db, result, outcome_fields, started_at=data.started_at, start_lat=data.start_lat,
+                              start_lng=data.start_lng, duration_s=vo.duration(data.started_at, data.client_now),
+                              appointment_amounts=appointment_amounts)
+            except Exception as e:
+                await db.rollback()
+                logger.error(f"visit outcome failed for log {result.id}: {e}", exc_info=True)
         logger.info(f"Pharmacy visit logged successfully with id: {result.id}")
         return result
     except HTTPException:

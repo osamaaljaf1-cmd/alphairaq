@@ -25,7 +25,7 @@ DEFAULTS: dict = {
     # territory difficulty
     "mult_mature": 1.0, "mult_developing": 1.2, "mult_emerging": 1.5,
     # measures
-    "gps_radius_m": 150.0, "shelf_target_pct": 30.0, "reach_tiers": "A,B",
+    "gps_radius_m": 100.0, "shelf_target_pct": 30.0, "reach_tiers": "A,B",
     "close_after_days": 3.0,
     # PIP (phase 3)
     "pip_low_months": 2.0, "pip_low_total": 65.0, "pip_target_months": 3.0, "pip_target_pct": 60.0, "pip_days": 60.0,

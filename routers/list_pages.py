@@ -265,8 +265,11 @@ async def pharmacy_visits_page(
     rows = (await db.execute(
         select(Activity_logs).where(where).order_by(Activity_logs.timestamp.desc().nullslast(), Activity_logs.id.desc()).offset(skip).limit(limit)
     )).scalars().all()
+    from services.visit_outcomes import outcome_labels
+
+    labels = await outcome_labels(db, [r.id for r in rows])  # the visit's result (none for older visits)
     return {
-        "items": [Activity_logsResponse.model_validate(r).model_dump() for r in rows],
+        "items": [{**Activity_logsResponse.model_validate(r).model_dump(), "outcome_label": labels.get(r.id)} for r in rows],
         "total": total,
         "skip": skip,
         "limit": limit,
