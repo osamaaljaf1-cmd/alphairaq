@@ -280,9 +280,13 @@ async def create_returns(
     """Create a new returns"""
     logger.debug(f"Creating new returns with data: {data}")
     
+    if not (data.invoice_number or "").strip():
+        raise HTTPException(status_code=400, detail="رقم الفاتورة مطلوب للمرتجع")
     service = ReturnsService(db)
     try:
-        result = await service.create(data.model_dump(), user_id=str(current_user.id))
+        payload = data.model_dump()
+        payload["invoice_number"] = data.invoice_number.strip()
+        result = await service.create(payload, user_id=str(current_user.id))
         if not result:
             raise HTTPException(status_code=400, detail="Failed to create returns")
         
