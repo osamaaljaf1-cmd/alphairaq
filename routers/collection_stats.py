@@ -139,3 +139,43 @@ async def collection_summary(
         "held_count": sum(e["held_count"] for e in rows),
         "users": rows,
     }
+
+
+@router.get("/mine")
+async def my_collection(
+    db: AsyncSession = Depends(get_db),
+    current_user: UserResponse = Depends(get_current_user),
+):
+    """The caller's own collection (a rep's dashboard card): today, this month, and what they hold now
+    (collected on any date, not handed to accounting yet). Same rules as /summary, only their own payments."""
+    uid = str(current_user.id)
+    today = datetime.now(_LOCAL_TZ).date()
+    month_start = date(today.year, today.month, 1)
+    month_start_utc = datetime.combine(month_start, time.min, tzinfo=_LOCAL_TZ).astimezone(timezone.utc)
+    not_canceled = or_(Payments.status.is_(None), Payments.status != "canceled")
+
+    out = {"today": today.isoformat(), "today_total": 0.0, "today_count": 0, "month_total": 0.0, "month_count": 0,
+           "held_total": 0.0, "held_count": 0}
+    rows = (await db.execute(
+        select(Payments.net_received, Payments.created_at)
+        .where(Payments.user_id == uid, not_canceled, Payments.created_at >= month_start_utc)
+    )).all()
+    for amount, created in rows:
+        if created is None:
+            continue
+        value = float(amount or 0)
+        out["month_total"] += value
+        out["month_count"] += 1
+        if _as_utc(created).astimezone(_LOCAL_TZ).date() == today:
+            out["today_total"] += value
+            out["today_count"] += 1
+    for (amount,) in (await db.execute(
+        select(Payments.net_received).where(
+            Payments.user_id == uid, not_canceled,
+            or_(Payments.handed_over.is_(None), Payments.handed_over.is_(False)))
+    )).all():
+        out["held_total"] += float(amount or 0)
+        out["held_count"] += 1
+    for k in ("today_total", "month_total", "held_total"):
+        out[k] = round(out[k], 2)
+    return out
