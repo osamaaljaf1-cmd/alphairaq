@@ -1,7 +1,7 @@
 """What a pharmacy visit came to (owner brief 2026-12-27, docs/superpowers/specs/2026-12-27-visit-outcomes-design.md).
 
 The rep picks the outcome with one tap; a visit without an order says why; a partial collection or a
-payment promise leaves a dated appointment with the promised amount (a collection appointment, so it
+payment promise leaves a dated appointment, with the promised amount if written (a collection appointment, so it
 shows in the daily plan); a pharmacy outside today's plan says why the rep went. The start (pharmacy
 chosen) and the end (saved) give the visit's length; with the distance from the pharmacy's confirmed
 location they mark a visit as suspicious - it is always saved.
@@ -54,8 +54,8 @@ COLLECTION_KINDS = {"full": "كامل", "partial": "جزئي"}
 SUSPICIOUS_LABELS = {"far": "بعيد عن الصيدلية", "short": "أقل من دقيقتين"}
 
 MIN_DURATION_S = 120  # shorter = suspicious
-MIN_PROMISE_AMOUNT = 1000  # a promised amount under this is a typo (106 typed for 106,000), refused
-PROMISE_AMOUNT_ERROR = "المبلغ الموعود لازم يكون 1,000 د.ع أو أكثر — تأكد من الأصفار"
+MIN_PROMISE_AMOUNT = 1000  # a promised amount (optional) under this is a typo (106 typed for 106,000), refused
+PROMISE_AMOUNT_ERROR = "مبلغ الاستحصال لازم يكون 1,000 د.ع أو أكثر — تأكد من الأصفار"
 MAX_DURATION_S = 12 * 3600  # a start older than this is a form left open, not a visit: no length
 NOTE_MAX = 300
 
@@ -88,7 +88,7 @@ def _text(v: Optional[str]) -> Optional[str]:
 
 
 def needs_promise(outcome: str, collection_kind: Optional[str]) -> bool:
-    """A payment promise, or a collection that was only partial, must leave a dated appointment with an amount."""
+    """A payment promise, or a collection that was only partial, must leave a dated appointment (the amount is optional)."""
     return outcome == "payment_promise" or (outcome in WITH_COLLECTION and collection_kind == "partial")
 
 

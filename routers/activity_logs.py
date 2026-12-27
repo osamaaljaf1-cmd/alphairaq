@@ -316,9 +316,8 @@ async def log_pharmacy_visit(
         if promise:
             if not dated:
                 raise HTTPException(status_code=422, detail="حدد موعد الدفع")
-            if any(a.amount is None or a.amount <= 0 for a in dated):
-                raise HTTPException(status_code=422, detail="اكتب المبلغ الموعود لكل موعد")
-            if any(a.amount < vo.MIN_PROMISE_AMOUNT for a in dated):
+            # the promised amount is optional; one that is written must be 1,000 or more (106 = a typo for 106,000)
+            if any(a.amount not in (None, 0) and a.amount < vo.MIN_PROMISE_AMOUNT for a in dated):
                 raise HTTPException(status_code=422, detail=vo.PROMISE_AMOUNT_ERROR)
             if any(a.date < vo.today_baghdad() for a in dated):
                 raise HTTPException(status_code=422, detail="موعد الدفع لازم يكون اليوم أو بعده")
