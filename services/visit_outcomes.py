@@ -54,6 +54,8 @@ COLLECTION_KINDS = {"full": "كامل", "partial": "جزئي"}
 SUSPICIOUS_LABELS = {"far": "بعيد عن الصيدلية", "short": "أقل من دقيقتين"}
 
 MIN_DURATION_S = 120  # shorter = suspicious
+MIN_PROMISE_AMOUNT = 1000  # a promised amount under this is a typo (106 typed for 106,000), refused
+PROMISE_AMOUNT_ERROR = "المبلغ الموعود لازم يكون 1,000 د.ع أو أكثر — تأكد من الأصفار"
 MAX_DURATION_S = 12 * 3600  # a start older than this is a form left open, not a visit: no length
 NOTE_MAX = 300
 
