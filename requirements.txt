@@ -39,3 +39,7 @@ stripe>=12.0.0
 # debts module dependencies (Excel import/export)
 pandas>=2.2.0
 openpyxl>=3.1.0
+
+# rep performance report PDF (Arabic shaping via HarfBuzz)
+fpdf2>=2.7.9
+uharfbuzz>=0.39

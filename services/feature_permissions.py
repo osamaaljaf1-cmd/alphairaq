@@ -45,6 +45,11 @@ FEATURES: Dict[str, dict] = {
     "leaves_request": {"roles": ("rep", "sales", "scientific", "manager")},
     "leaves_approve": {"roles": ("admin", "manager")},
     "holidays_manage": {"roles": ("admin",)},
+    # the rep performance report (Smart Reports): view, PDF export, and «every rep» (else the manager's team,
+    # a rep himself)
+    "rep_performance_view": {"roles": ("admin", "manager")},
+    "rep_performance_export": {"roles": ("admin", "manager")},
+    "rep_performance_all": {"roles": ("admin",)},
 }
 
 

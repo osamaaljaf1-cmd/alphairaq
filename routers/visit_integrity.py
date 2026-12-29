@@ -89,8 +89,9 @@ async def summary(month: Optional[str] = None, rep_id: Optional[int] = None,
               "rep_name": users.get(v["user_id"], {}).get("name"), "flag_labels": [vi.FLAG_LABELS[f] for f in v["flags"]]}
              for v in flagged[:LIST_LIMIT]]
     await vi.ensure_tables(db)
+    burst_count, burst_window = await vi.burst_rule(db)
     return {"month": label, "flag_labels": vi.FLAG_LABELS,
-            "rules": {"radius_m": vi.DEFAULT_RADIUS_M, "burst": f"أكثر من {vi.BURST_COUNT} زيارات خلال {vi.BURST_WINDOW_S // 60} دقايق",
+            "rules": {"radius_m": vi.DEFAULT_RADIUS_M, "burst": f"أكثر من {burst_count} زيارات خلال {round(burst_window / 60, 1):g} دقايق",
                       "note": f"نفس الملاحظة ({vi.NOTE_MIN_CHARS} حرف أو أكثر) لـ{vi.NOTE_MIN_CUSTOMERS} زبائن أو أكثر بنفس اليوم",
                       "max_accuracy_m": vi.MAX_ACCURACY_M, "trusted_accuracy_m": vi.TRUSTED_ACCURACY_M,
                       "from": vi.RULES_FROM.date().isoformat()},

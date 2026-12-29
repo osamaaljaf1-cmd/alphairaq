@@ -39,7 +39,12 @@ DEFAULTS: dict = {
     "msw_coverage": 40.0, "msw_frequency": 30.0, "msw_adherence": 30.0,
     "msw_quality": 60.0, "msw_objectives": 40.0,
     "msw_location": 60.0, "msw_ontime": 40.0,
+    # visit integrity: more than burst_count visits within burst_window_s seconds = «متلاحقة»
+    "burst_count": 3.0, "burst_window_s": 300.0,
+    # the rep performance report's 4 proposed items (shown as «مقترح», never in the official total)
+    "pw_collect_quality": 25.0, "pw_area": 25.0, "pw_market": 25.0, "pw_followup": 25.0, "market_hours": 6.0,
 }
+PROPOSED_KEYS = ("pw_collect_quality", "pw_area", "pw_market", "pw_followup")
 ADVISOR_KEYS = tuple(k for k in DEFAULTS if k.startswith("adv_"))
 CASES = ("credit", "skill", "will", "territory")
 TEXT_KEYS = frozenset({"reach_tiers"})
@@ -106,6 +111,14 @@ def validate(s: dict) -> list[str]:
     for k in ("green_min", "yellow_min", "min_weight", "gate_threshold", "gate_cap", "shelf_target_pct", *ADVISOR_KEYS):
         if not 0 <= float(s[k]) <= 100:
             errors.append(f"القيمة {k} لازم تكون بين 0 و 100")
+    if abs(sum(float(s[k]) for k in PROPOSED_KEYS) - 100) > 0.01:
+        errors.append("مجموع أوزان البنود المقترحة لازم يكون 100")
+    if float(s["burst_count"]) < 1:
+        errors.append("عدد الزيارات المتلاحقة لازم يكون 1 أو أكثر")
+    if float(s["burst_window_s"]) <= 0:
+        errors.append("مدة الزيارات المتلاحقة لازم تكون أكبر من صفر")
+    if float(s["market_hours"]) <= 0:
+        errors.append("ساعات السوق لازم تكون أكبر من صفر")
     if float(s["yellow_min"]) >= float(s["green_min"]):
         errors.append("حد الأصفر لازم يكون أقل من حد الأخضر")
     if float(s["gps_radius_m"]) <= 0:

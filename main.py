@@ -114,7 +114,7 @@ async def lifespan(app: FastAPI):
     from services.customer_status import loop as customer_status_loop
 
     customer_status_task = None
-    if db_manager.async_session_maker is not None:
+    if os.environ.get("CUSTOMER_STATUS_JOB", "1") != "0" and db_manager.async_session_maker is not None:
         customer_status_task = asyncio.create_task(customer_status_loop(db_manager.async_session_maker))
 
     logger.info("=== Application startup completed successfully ===")

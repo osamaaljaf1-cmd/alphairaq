@@ -159,6 +159,9 @@ class DatabaseManager:
 
             logger.info("Creating async session maker...")
             self.async_session_maker = async_sessionmaker(self.engine, class_=AsyncSession, expire_on_commit=False)
+            from services import staging_guard
+
+            staging_guard.install()  # STAGING=1: no bell events / alerts / messages are written
             logger.info("Async session maker created successfully")
 
             logger.info("Database connection initialized successfully")

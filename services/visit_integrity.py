@@ -68,7 +68,7 @@ def rules_start(start: datetime) -> datetime:
 FLAG_LABELS = {
     "out_of_range": "خارج النطاق",
     "no_location": "بدون موقع",
-    "burst": "أكثر من 3 زيارات خلال 5 دقايق",
+    "burst": "زيارات متلاحقة (أكثر من الحد خلال دقايق)",
     "repeated_note": "ملاحظة مكررة لعدة زبائن",
     "short": "زيارة أقل من دقيقتين",
 }
@@ -135,6 +135,15 @@ async def radius_by_user(db: AsyncSession, user_ids: Iterable[str]) -> Dict[str,
     return {u: float((per_rep.get(reps[u]) or {}).get("gps_radius_m") or company) if u in reps else company for u in users}
 
 
+async def burst_rule(db: AsyncSession) -> Tuple[int, float]:
+    """«متلاحقة»: more than this many visits within this many seconds (evaluation settings burst_count /
+    burst_window_s, 3 and 300 by default)."""
+    from services.rep_scorecard import company_settings
+
+    s = await company_settings(db)
+    return int(float(s.get("burst_count") or BURST_COUNT)), float(s.get("burst_window_s") or BURST_WINDOW_S)
+
+
 async def record_visit(db: AsyncSession, log: Activity_logs, accuracy_m: Optional[float], user: Optional[dict] = None,
                        propose: bool = False) -> dict:
     """On save: the distance to the customer's confirmed location, and a location proposal when the
@@ -199,6 +208,7 @@ async def visit_flags(db: AsyncSession, start: datetime, end: datetime, user_ids
     checks = {c.log_id: c for c in (await db.execute(select(VisitChecks).where(VisitChecks.log_id.in_([l.id for l in logs])))).scalars().all()}
     where = await spots(db, [l.pharmacy_id for l in logs if l.type != "doctor_visit"], [l.doctor_id for l in logs if l.type == "doctor_visit"])
     radius = await radius_by_user(db, [l.user_id for l in logs])
+    burst_count, burst_window = await burst_rule(db)
 
     rows: Dict[int, dict] = {}
     for l in logs:
@@ -243,9 +253,9 @@ async def visit_flags(db: AsyncSession, start: datetime, end: datetime, user_ids
             if ti is None:
                 continue
             j = max(j, i)
-            while j + 1 < len(visits) and visits[j + 1]["timestamp"] and (visits[j + 1]["timestamp"] - ti).total_seconds() <= BURST_WINDOW_S:
+            while j + 1 < len(visits) and visits[j + 1]["timestamp"] and (visits[j + 1]["timestamp"] - ti).total_seconds() <= burst_window:
                 j += 1
-            if j - i + 1 > BURST_COUNT:
+            if j - i + 1 > burst_count:
                 for k in range(i, j + 1):
                     if "burst" not in visits[k]["flags"]:
                         visits[k]["flags"].append("burst")
