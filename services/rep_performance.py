@@ -13,6 +13,7 @@ Spec: docs/superpowers/specs/2026-12-29-rep-performance-report-design.md."""
 from __future__ import annotations
 
 from collections import Counter
+from types import SimpleNamespace
 from datetime import date, datetime, timedelta, timezone
 from typing import Dict, Iterable, List, Optional, Set, Tuple
 
@@ -214,11 +215,21 @@ async def rep_list(db: AsyncSession, user: UserResponse) -> List[dict]:
 
 # ---------------------------------------------------------------- reading the period once
 
+def keep_loaded(db: AsyncSession) -> None:
+    """The report only reads, but a shared function may commit once (a first-run table or default rows:
+    rep_scorecard.ensure_tables, coaching options). A commit expires every row already read, and reading an
+    expired attribute from async code fails (MissingGreenlet). This request's session keeps them."""
+    db.sync_session.expire_on_commit = False
+
+
 class Period:
     """Everything the sections share, read once."""
 
     def __init__(self, rep: Representatives, first: date, last: date, today: date):
-        self.rep, self.first, self.last, self.today = rep, first, last, today
+        # a plain copy: a commit inside a shared function (settings, scorecard) expires the ORM row, and reading
+        # an expired attribute from async code fails (MissingGreenlet)
+        self.rep = SimpleNamespace(id=rep.id, name=rep.name, role=rep.role, user_id=rep.user_id)
+        self.first, self.last, self.today = first, last, today
         self.upto = min(last, today)  # the part of the period that has happened
         self.start, self.end = day_start_utc(first), day_start_utc(last + timedelta(days=1))
 
@@ -477,17 +488,26 @@ async def sec_sales(db: AsyncSession, p: Period) -> dict:
     from services.leave_days import rep_working_days
 
     fig = await metrics.scope_figures(db, p.start, p.end, [p.rep.id])
-    ach = await month_achievement(db, p.last.year, p.last.month)
-    mine = ach["reps"].get(p.rep.id, {})
-    month_target = mine.get("target_amount")
-    m_first = p.last.replace(day=1)
-    m_last = date(m_first.year + (m_first.month == 12), m_first.month % 12 + 1, 1) - timedelta(days=1)
-    whole_month = p.first == m_first and p.last == m_last
-    target = month_target
-    if month_target and not whole_month:
-        month_days = await rep_working_days(db, p.rep.id, m_first, m_last)
-        period_days = await rep_working_days(db, p.rep.id, max(p.first, m_first), min(p.last, m_last))
-        target = round(month_target * period_days / month_days, 2) if month_days else None
+    # the target of each month the period touches, pro-rated by the rep's working days of that month in the
+    # period (a week across 31-12 / 01-01 takes a share of both); focus products: the month of the last day so far
+    ref = p.upto
+    ach = await month_achievement(db, ref.year, ref.month)
+    month_target = ach["reps"].get(p.rep.id, {}).get("target_amount")
+    target, whole_month, m_first = None, False, p.first.replace(day=1)
+    while m_first <= p.last:
+        m_last = date(m_first.year + (m_first.month == 12), m_first.month % 12 + 1, 1) - timedelta(days=1)
+        a = ach if (m_first.year, m_first.month) == (ref.year, ref.month) else await month_achievement(db, m_first.year, m_first.month)
+        t = a["reps"].get(p.rep.id, {}).get("target_amount")
+        if t:
+            if p.first <= m_first and p.last >= m_last:
+                share, whole_month = float(t), p.first == m_first and p.last == m_last
+            else:
+                month_days = await rep_working_days(db, p.rep.id, m_first, m_last)
+                period_days = await rep_working_days(db, p.rep.id, max(p.first, m_first), min(p.last, m_last))
+                share = float(t) * period_days / month_days if month_days else 0.0
+            target = (target or 0.0) + share
+        m_first = m_last + timedelta(days=1)
+    target = round(target, 2) if target else None
     returns_by_product: Dict[int, float] = {}
     users = {p.rep.user_id}
     from models.returns import Returns
@@ -515,13 +535,12 @@ async def sec_followup(db: AsyncSession, p: Period) -> dict:
     with_date = {lid for (lid,) in (await db.execute(select(CollectionAppointments.log_id).where(
         CollectionAppointments.log_id.in_([l.id for l in collection_logs] or [-1])).distinct())).all()}
     with_date |= {l.id for l in collection_logs if l.collection_date}
-    try:
-        from models.visit_outcomes import VisitOutcomes
+    from models.visit_outcomes import VisitOutcomes
+    from services.visit_outcomes import ensure_tables as ensure_outcomes
 
-        with_date |= {lid for (lid,) in (await db.execute(select(VisitOutcomes.log_id).where(
-            VisitOutcomes.log_id.in_([l.id for l in collection_logs] or [-1]), VisitOutcomes.outcome == "payment_promise"))).all()}
-    except Exception:  # the outcomes table appears on first use
-        await db.rollback()
+    await ensure_outcomes(db)  # the outcomes table appears on first use (never a rollback: it expires what's read)
+    with_date |= {lid for (lid,) in (await db.execute(select(VisitOutcomes.log_id).where(
+        VisitOutcomes.log_id.in_([l.id for l in collection_logs] or [-1]), VisitOutcomes.outcome == "payment_promise"))).all()}
     productive = [l for l in collection_logs if l.id in with_date or p.paid_on(local_dt(l.timestamp).date(), l.pharmacy_id) > 0]
     # planned customers not visited (past days only, leave days out)
     missed = []
@@ -545,15 +564,14 @@ async def sec_followup(db: AsyncSession, p: Period) -> dict:
 
 
 async def _dismissed_in(db: AsyncSession, p: Period) -> int:
-    try:
-        logs = [lid for (lid,) in (await db.execute(select(Activity_logs.id).where(
-            Activity_logs.user_id == p.rep.user_id, Activity_logs.visit_type == "debt_follow_up"))).all()]
-        return int((await db.execute(select(func.count()).select_from(CollectionAppointmentDismissals).where(
-            CollectionAppointmentDismissals.log_id.in_(logs or [-1]), CollectionAppointmentDismissals.collection_date >= p.first,
-            CollectionAppointmentDismissals.collection_date <= p.last))).scalar() or 0)
-    except Exception:
-        await db.rollback()
-        return 0
+    from routers.collections import ensure_appointments_table
+
+    await ensure_appointments_table(db)
+    logs = [lid for (lid,) in (await db.execute(select(Activity_logs.id).where(
+        Activity_logs.user_id == p.rep.user_id, Activity_logs.visit_type == "debt_follow_up"))).all()]
+    return int((await db.execute(select(func.count()).select_from(CollectionAppointmentDismissals).where(
+        CollectionAppointmentDismissals.log_id.in_(logs or [-1]), CollectionAppointmentDismissals.collection_date >= p.first,
+        CollectionAppointmentDismissals.collection_date <= p.last))).scalar() or 0)
 
 
 async def _classes(db: AsyncSession, p: Period) -> Tuple[list, Dict[int, str]]:
@@ -617,10 +635,11 @@ async def sec_score(db: AsyncSession, p: Period, sections: Dict[str, dict]) -> d
     from services import rep_scorecard as rs
     from services.scorecard_math import PILLAR_LABELS
 
-    cards = await rs.compute_month(db, p.last.year, p.last.month, [p.rep.id], p.today)
+    ref = p.upto  # the month of the last day that has happened (a week across months scores the current month)
+    cards = await rs.compute_month(db, ref.year, ref.month, [p.rep.id], p.today)
     card = cards.get(p.rep.id) or {}
     closed = await rs.closed_rows(db, rep_ids=[p.rep.id])
-    this_month = rs.month_key(p.last.year, p.last.month)
+    this_month = rs.month_key(ref.year, ref.month)
     prev = next((r for r in closed if r.month < this_month), None)
     parts = []
     for name, pill in (card.get("pillars") or {}).items():
@@ -747,6 +766,7 @@ async def build(db: AsyncSession, rep: Representatives, first: date, last: date,
     """visit_days (the PDF, which has no map): "all" or "odd" days of the day table also carry their visit list."""
     from services.rep_performance_tips import tips_for
 
+    keep_loaded(db)
     p = await Period(rep, first, last, today).load(db)
     out: Dict[str, dict] = {}
     need = set(sections)
@@ -771,7 +791,7 @@ async def build(db: AsyncSession, rep: Representatives, first: date, last: date,
         if with_tips:
             sec["tips"] = tips_for(key, sec.get("data") or {}, {k: (v.get("data") or {}) for k, v in out.items()})
         result[key] = sec
-    return {"rep": {"id": rep.id, "name": rep.name, "role": rep.role},
+    return {"rep": {"id": p.rep.id, "name": p.rep.name, "role": p.rep.role},
             "period": {"from": first.isoformat(), "to": last.isoformat(), "upto": p.upto.isoformat()},
             "sections": result, "order": list(sections), "generated_at": datetime.now(BAGHDAD).isoformat(timespec="minutes"),
             "with_tips": with_tips}
@@ -804,6 +824,7 @@ async def day_visits(db: AsyncSession, p: Period, d: date) -> List[dict]:
 
 async def day_detail(db: AsyncSession, rep: Representatives, d: date, today: date) -> dict:
     """One day: the ordered visits (time, pharmacy, type, collected, distance, flags), map points, timeline."""
+    keep_loaded(db)
     p = await Period(rep, d, d, today).load(db)
     visits = await day_visits(db, p, d)
     started = p.started.get(d)

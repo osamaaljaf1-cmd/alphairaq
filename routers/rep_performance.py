@@ -97,7 +97,7 @@ async def pdf(
     visit_days = "all" if (last - first).days < 7 else "odd"
     data = await rp.build(db, rep, first, last, rp.parse_sections(sections), today, _with_tips(role), visit_days)
     body = render(data, datetime.now(rp.BAGHDAD))
-    name = file_name(rep.name, first, last)
+    name = file_name(data["rep"]["name"], first, last)
     return Response(content=body, media_type="application/pdf", headers={
         "Content-Disposition": f"attachment; filename=\"rep-performance.pdf\"; filename*=UTF-8''{quote(name)}",
         "Access-Control-Expose-Headers": "Content-Disposition",
