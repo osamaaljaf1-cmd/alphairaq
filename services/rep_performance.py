@@ -743,7 +743,8 @@ def parse_sections(raw: Optional[str]) -> List[str]:
 
 
 async def build(db: AsyncSession, rep: Representatives, first: date, last: date, sections: List[str], today: date,
-                with_tips: bool) -> dict:
+                with_tips: bool, visit_days: Optional[str] = None) -> dict:
+    """visit_days (the PDF, which has no map): "all" or "odd" days of the day table also carry their visit list."""
     from services.rep_performance_tips import tips_for
 
     p = await Period(rep, first, last, today).load(db)
@@ -757,7 +758,12 @@ async def build(db: AsyncSession, rep: Representatives, first: date, last: date,
     if "score" in need:
         out["score"] = await sec_score(db, p, out)
     if "days" in need:
-        out["days"] = {"value": None, "unit": "", "status": "none", "data": {"rows": await sec_days(db, p)}}
+        rows = await sec_days(db, p)
+        if visit_days:
+            for r in rows:
+                if r["visits"] and (visit_days == "all" or r["odd"]):
+                    r["visit_list"] = await day_visits(db, p, date.fromisoformat(r["date"]))
+        out["days"] = {"value": None, "unit": "", "status": "none", "data": {"rows": rows}}
     result = {}
     for key in sections:
         sec = dict(out[key])
@@ -771,29 +777,35 @@ async def build(db: AsyncSession, rep: Representatives, first: date, last: date,
             "with_tips": with_tips}
 
 
+VISIT_TYPES = {"new_order": "طلبية", "debt_follow_up": "استحصال", "follow_up": "متابعة"}
+FLAG_TEXT = {"out_of_range": "بعيد عن الصيدلية", "no_location": "بدون موقع", "burst": "متلاحقة", "repeated_note": "ملاحظة مكررة",
+             "gap": "بعد السابقة بـ3 دقايق أو أقل", "late": "بعد 10 بالليل"}
+
+
+async def day_visits(db: AsyncSession, p: Period, d: date) -> List[dict]:
+    """The day's visits in order: time, customer, type, collected, distance, flags (doubtful = any flag)."""
+    rules_rows, _ = await _integrity_rows(db, p)
+    by_id = {r["id"]: r for r in rules_rows}
+    logs = p.logs_on(d)
+    tflags = visit_time_flags([l.timestamp if l.timestamp.tzinfo else l.timestamp.replace(tzinfo=timezone.utc) for l in logs])
+    out = []
+    for n, (l, tf) in enumerate(zip(logs, tflags), start=1):
+        r = by_id.get(l.id) or {}
+        flags = list(r.get("flags") or []) + sorted(tf)
+        t = local_dt(l.timestamp)
+        out.append({"n": n, "log_id": l.id, "time": t.strftime("%H:%M"), "kind": "doctor" if l.type == "doctor_visit" else "pharmacy",
+                    "name": (l.doctor_name if l.type == "doctor_visit" else l.pharmacy_name) or "",
+                    "visit_type": VISIT_TYPES.get(l.visit_type or "", l.visit_type or "زيارة"),
+                    "collected": round(p.paid_on(d, l.pharmacy_id), 2) if l.type == "pharmacy_visit" else 0.0,
+                    "distance_m": r.get("distance_m"), "flags": flags, "flag_labels": [FLAG_TEXT.get(f, f) for f in flags],
+                    "doubtful": bool(flags), "lat": l.latitude, "lng": l.longitude})
+    return out
+
+
 async def day_detail(db: AsyncSession, rep: Representatives, d: date, today: date) -> dict:
     """One day: the ordered visits (time, pharmacy, type, collected, distance, flags), map points, timeline."""
     p = await Period(rep, d, d, today).load(db)
-    rules_rows, _ = await _integrity_rows(db, p)
-    by_id = {r["id"]: r for r in rules_rows}
-    logs = p.logs
-    tflags = visit_time_flags([l.timestamp if l.timestamp.tzinfo else l.timestamp.replace(tzinfo=timezone.utc) for l in logs])
-    types = {"new_order": "طلبية", "debt_follow_up": "استحصال", "follow_up": "متابعة"}
-    visits = []
-    for n, (l, tf) in enumerate(zip(logs, tflags), start=1):
-        r = by_id.get(l.id) or {}
-        flags = list(r.get("flags") or [])
-        if "gap" in tf:
-            flags.append("gap")
-        if "late" in tf:
-            flags.append("late")
-        t = local_dt(l.timestamp)
-        visits.append({"n": n, "log_id": l.id, "time": t.strftime("%H:%M"), "kind": "doctor" if l.type == "doctor_visit" else "pharmacy",
-                       "name": (l.doctor_name if l.type == "doctor_visit" else l.pharmacy_name) or "",
-                       "visit_type": types.get(l.visit_type or "", l.visit_type or "زيارة"),
-                       "collected": round(p.paid_on(d, l.pharmacy_id), 2) if l.type == "pharmacy_visit" else 0.0,
-                       "distance_m": r.get("distance_m"), "flags": flags, "doubtful": bool(flags),
-                       "lat": l.latitude, "lng": l.longitude})
+    visits = await day_visits(db, p, d)
     started = p.started.get(d)
     timeline = ([{"time": started.strftime("%H:%M"), "label": "بدأ اليوم"}] if started else []) + \
                [{"time": v["time"], "label": v["name"], "doubtful": v["doubtful"]} for v in visits]

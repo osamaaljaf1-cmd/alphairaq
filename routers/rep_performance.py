@@ -93,7 +93,9 @@ async def pdf(
         raise HTTPException(status_code=403, detail="ما عندك صلاحية تصدير التقرير")
     today = rp.today_baghdad()
     first, last = rp.parse_period(period, from_, to, today)
-    data = await rp.build(db, rep, first, last, rp.parse_sections(sections), today, _with_tips(role))
+    # the PDF has no map: a week or less lists every day's visits, a longer period only the odd days'
+    visit_days = "all" if (last - first).days < 7 else "odd"
+    data = await rp.build(db, rep, first, last, rp.parse_sections(sections), today, _with_tips(role), visit_days)
     body = render(data, datetime.now(rp.BAGHDAD))
     name = file_name(rep.name, first, last)
     return Response(content=body, media_type="application/pdf", headers={
