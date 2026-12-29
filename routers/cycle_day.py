@@ -141,7 +141,7 @@ async def _day_out(db: AsyncSession, user: UserResponse, rep: Representatives, d
         rows.append({
             **base(i.kind, i.customer_id), "id": i.id, "shift": i.shift, "reason": i.reason,
             "tags": [t for t in (i.tags or "").split(",") if t], "code": i.code, "amount": i.amount,
-            "appointment_date": i.appointment_date, "need_by": i.need_by, "planned": bool(i.planned),
+            "appointment_date": i.appointment_date, "need_by": i.need_by, "planned": True,  # in the plan = planned
             "status": "done" if st["done"] else i.status, "postponed_to": i.postponed_to, "note": i.note,
             "visited_at": st["visited_at"], "log_id": st["log_id"], "collected": st["collected"], "backup": bool(i.backup),
         })
@@ -245,7 +245,7 @@ async def day_candidates(plan_date: str, area_id: int = Query(...), rep_id: Opti
 
 @router.post("/{plan_date}/start")
 async def start_day(plan_date: str, db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
-    """The rep starts his day: calls added from now on are unplanned."""
+    """The rep starts his day (recorded; calls of the plan stay planned whenever they are added)."""
     rep = await _my_rep(db, current_user)
     d = _day(plan_date)
     if d != _today():
@@ -287,7 +287,7 @@ async def autofill_day(plan_date: str, data: AutoFillRequest, db: AsyncSession =
     cap = capacity(settings, kind, target)
     count = {s: sum(1 for i in items if (i.shift == s or len(cap) == 1) and i.status == "open" and (not i.backup or i.reason == "replacement")) for s in cap}
     reserve_left = (backup_count(settings, target) - sum(1 for i in items if i.backup and i.reason != "replacement" and i.status == "open")) if target else 0
-    planned = (await day_started(db, rep.id, rep.user_id, d)) is None
+    planned = True  # every call of the plan is planned, whenever it was added (owner 2026-12-28)
     order = max([i.sort_order for i in items] or [0]) + 1
     added = added_backup = 0
     for c in await candidates(db, rep.user_id, area_ids, d, settings, kind):
@@ -345,7 +345,7 @@ async def _autofill_split(db: AsyncSession, user: UserResponse, rep: Representat
 
     count = {s: sum(1 for i in items if fit(i) == s and i.status == "open" and (not i.backup or i.reason == "replacement")) for s in cap}
     reserve_left = backup_count(settings, target) - sum(1 for i in items if i.backup and i.reason != "replacement" and i.status == "open")
-    planned = (await day_started(db, rep.id, rep.user_id, d)) is None
+    planned = True  # every call of the plan is planned, whenever it was added (owner 2026-12-28)
     order = max([i.sort_order for i in items] or [0]) + 1
     added = added_backup = 0
     left: List[tuple] = []
@@ -400,7 +400,7 @@ class AddItemRequest(BaseModel):
 
 @router.post("/{plan_date}/items")
 async def add_item(plan_date: str, data: AddItemRequest, db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
-    """Add a call by hand. After the day started it is unplanned (زيارة طارئة)."""
+    """Add a call by hand. It is part of the plan (planned) whenever it is added."""
     rep = await _plan_rep(db, current_user, data.rep_id)
     d = _editable_day(plan_date)
     kind = plan_kind(rep.role)
@@ -428,7 +428,7 @@ async def add_item(plan_date: str, data: AddItemRequest, db: AsyncSession = Depe
             Cycle_day_items.kind == want, Cycle_day_items.customer_id == data.customer_id))).first():
         raise HTTPException(status_code=409, detail="موجود بخطة اليوم")
     c = dict(await _snapshot(db, rep, d, want, data.customer_id, customer.area_id), kind=want, id=data.customer_id)
-    planned = (await day_started(db, rep.id, rep.user_id, d)) is None
+    planned = True  # every call of the plan is planned, whenever it was added (owner 2026-12-28)
     order = max([i.sort_order for i in await _items(db, rep.id, d)] or [0]) + 1
     db.add(_new_item(rep, d, c, shift, planned, order, current_user))
     await db.commit()
@@ -491,7 +491,7 @@ async def update_item(item_id: int, data: ItemUpdate, db: AsyncSession = Depends
             if not exists:
                 c = {"kind": item.kind, "id": item.customer_id, "reason": item.reason, "tags": [t for t in (item.tags or "").split(",") if t],
                      "code": item.code, "amount": item.amount, "appointment_date": item.appointment_date, "need_by": item.need_by}
-                planned = (await day_started(db, rep.id, rep.user_id, to)) is None
+                planned = True
                 db.add(_new_item(rep, to, c, item.shift, planned, 0, current_user, reason="postponed"))
             item.postponed_to = to.isoformat()
         else:

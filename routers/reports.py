@@ -509,7 +509,6 @@ def _next_working_day(d: date) -> date:
 async def make_task(alert_id: int, data: TaskIn, db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
     """Put the alert into a rep's daily plan as a required call (reason "alert"); it closes by itself
     when the call is done, and comes back if the day passes and the cause still holds."""
-    from services.cycle_day import day_started
 
     scope = await _viewer(db, current_user)
     role = await resolve_user_role(db, current_user)
@@ -553,12 +552,11 @@ async def make_task(alert_id: int, data: TaskIn, db: AsyncSession = Depends(get_
         existing.note = ((existing.note + " — " if existing.note else "") + text)[:800]
         item = existing
     else:
-        started = await day_started(db, rep.id, rep.user_id, day)
         order = (await db.execute(select(func.max(Cycle_day_items.sort_order)).where(
             Cycle_day_items.representative_id == rep.id, Cycle_day_items.plan_date == day.isoformat()))).scalar() or 0
         item = Cycle_day_items(
             representative_id=rep.id, plan_date=day.isoformat(), kind=kind, customer_id=customer, shift=shift,
-            reason="alert", tags="alert", note=text[:800], planned=started is None, backup=False, status="open",
+            reason="alert", tags="alert", note=text[:800], planned=True, backup=False, status="open",
             amount=d.get("remaining") if a.kind in ("postponing", "buying_not_paying") else None,
             need_by=d.get("need_by"), sort_order=order + 1, added_by=str(current_user.id), added_at=datetime.now(timezone.utc))
         db.add(item)

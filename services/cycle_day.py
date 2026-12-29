@@ -11,11 +11,12 @@ Suggestions for a day in an area (``candidates``), most urgent first:
 Auto-Fill takes them in that order up to the day's capacity. A sales rep's day holds his daily
 visits (set in his profile, 15-25, else the admin default) as main calls plus a reserve (backup_pct,
 25 -> 5) for calls that fall through; an area short of that is completed from another area. A
-medical rep's day: evening clinics first, then the morning. Collection appointments are always taken.
+medical rep's day: evening clinics first, then the morning. Collection appointments are always taken,
+and the rep's own appointments of that day in his other areas join the day too.
 
 A call is done when the rep logged a visit to that customer that day (pharmacy / doctor visit), or
-- a collection call - a payment from it. A visit to a customer outside the plan is unplanned, as is
-a call added after the day started. Adherence = planned main calls done (a reserve call done
+- a collection call - a payment from it. Every call of the day's plan is planned, whenever it was added
+(owner 2026-12-28); only a visit to a customer outside the plan is unplanned (زيارة طارئة). Adherence = planned main calls done (a reserve call done
 stands in for a main one that was not) / planned main calls."""
 import math
 from datetime import date, datetime, timezone
@@ -33,7 +34,8 @@ from models.pharmacies import Pharmacies
 from services.coaching_brief import BAGHDAD, _as_utc
 from services.customer_classification import classify, overdue_by_pharmacy, pharmacy_auto, pharmacy_name_keys
 from services.customer_names import normalize_name
-from services.cycle_plan import day_start_utc, local_day, required_per_month, reorder_due, rep_visits, territory_accounts, territory_card
+from services.cycle_plan import (day_start_utc, local_day, own_appointments_on, required_per_month, reorder_due, rep_visits,
+                                 territory_accounts, territory_card)
 
 REASONS = ("collection", "at_risk", "reorder", "linked", "overdue", "cycle", "postponed", "replacement", "manual", "alert", "objective")
 # "alert": a smart-reports alert a manager turned into a call (routers/reports.py)
@@ -92,10 +94,13 @@ async def candidates(db: AsyncSession, rep_user_id: str, area_ids: List[int], da
 
     if kind == "sales":
         accounts = {p[0]: p[1] for p in pharmacies}
+        # the rep's own collection appointments of the day in his other areas come too (owner 2026-12-29)
+        own = [a for a in await own_appointments_on(db, rep_user_id, day) if a["pharmacy_id"] not in accounts]
+        accounts.update({a["pharmacy_id"]: a["pharmacy_name"] for a in own})
         cls = await classify(db, "pharmacy", list(accounts), today, credit, auto)
         remaining = await overdue_by_pharmacy(db, today, -1)  # everything still owed
         col = card["collections"]
-        for a in col["appointments"]:
+        for a in col["appointments"] + own:
             _add(out, ("pharmacy", a["pharmacy_id"]), "collection", appointment_date=a["date"],
                  amount=round(remaining.get(a["pharmacy_id"], 0.0), 2) or None)
         for d in col["overdue_list"]:
@@ -224,7 +229,7 @@ async def month_adherence(db: AsyncSession, rep_id: int, rep_user_id: str, first
     rows = []
     for i in items:
         st = item_state(i, date.fromisoformat(i.plan_date), visits, paid, keys)
-        rows.append({"planned": i.planned, "backup": bool(i.backup), "status": "done" if st["done"] else i.status})
+        rows.append({"planned": True, "backup": bool(i.backup), "status": "done" if st["done"] else i.status})
     return adherence(rows)
 
 

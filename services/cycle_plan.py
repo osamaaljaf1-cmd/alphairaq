@@ -107,6 +107,33 @@ async def open_appointments(db: AsyncSession, pharmacy_ids: List[int]) -> List[d
     return list(nearest.values())
 
 
+async def own_appointments_on(db: AsyncSession, rep_user_id: str, day: date) -> List[dict]:
+    """The open collection appointments this rep set himself that fall on ``day``, at active pharmacies,
+    whatever their area: they go into his plan for that day (owner 2026-12-29). An appointment another
+    rep set at the same pharmacy is that rep's."""
+    from routers.collections import _resolve_appointments
+
+    pids = [p for (p,) in (await db.execute(select(Activity_logs.pharmacy_id).where(
+        Activity_logs.type == "pharmacy_visit", Activity_logs.collection_date.isnot(None),
+        Activity_logs.user_id == rep_user_id, Activity_logs.pharmacy_id.isnot(None)).distinct())).all()]
+    if not pids:
+        return []
+    names = dict((await db.execute(select(Pharmacies.id, Pharmacies.name).where(
+        Pharmacies.id.in_(pids), active_filter(Pharmacies)))).all())
+    if not names:
+        return []
+    logs = (await db.execute(select(Activity_logs).where(  # every visit of these pharmacies: the latest one decides
+        Activity_logs.type == "pharmacy_visit", Activity_logs.collection_date.isnot(None),
+        Activity_logs.pharmacy_id.in_(list(names))))).scalars().all()
+    out: Dict[int, dict] = {}
+    for r in await _resolve_appointments(db, list(logs)):
+        pid = r["log"].pharmacy_id
+        if r["date"] == day and str(r["log"].user_id) == str(rep_user_id) and pid not in out:
+            out[pid] = {"pharmacy_id": pid, "pharmacy_name": names[pid], "date": r["date"],
+                        "number": r["number"], "invoices": r["invoices"]}
+    return list(out.values())
+
+
 async def customer_types(db: AsyncSession, pharmacies: Iterable[tuple]) -> Dict[int, str]:
     """pharmacy/warehouse/pos for [(id, name, ...)]: a manager's correction, else the name's first word."""
     pharmacies = list(pharmacies)
