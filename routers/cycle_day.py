@@ -36,6 +36,8 @@ from services.shift_split import SHIFTS, day_split, describe, shift_of, total, t
 
 logger = logging.getLogger(__name__)
 
+from services.leave_days import KINDS as LEAVE_KINDS, holidays_between, off_days, on_leave
+
 router = APIRouter(prefix="/api/v1/cycle/day", tags=["cycle-plan"])
 
 MAX_POSTPONE_DAYS = 14
@@ -165,13 +167,23 @@ async def _day_out(db: AsyncSession, user: UserResponse, rep: Representatives, d
     me = (await db.execute(select(Representatives.id).where(Representatives.user_id == user.id))).scalar()
     own = me == rep.id
     manages = not own and (await require_view_any(db, user, (PAGE,))) in ("manager", "admin", None)
+    # a day off: the rep's approved leave (nothing required, nothing to add) or a company holiday (like Friday)
+    off = (await off_days(db, rep.id, d, d)).get(d)
+    leave = await on_leave(db, rep.id, d) if off == "leave" else None
+    holiday_name = (await holidays_between(db, d, d)).get(d) if off == "holiday" else None
+    if off:
+        target = 0 if kind == "sales" else None
+    stats = adherence([] if off == "leave" else rows + unplanned_visits)
     return {
         "date": d.isoformat(), "rep_id": rep.id, "rep_name": rep.name, "plan_kind": kind,
-        "editable": (own or manages) and d >= _today(), "own": own, "is_today": d == _today(),
+        "off": off, "holiday_name": holiday_name,
+        "leave": {"id": leave.id, "kind": leave.kind, "kind_label": LEAVE_KINDS.get(leave.kind, leave.kind),
+                  "start_date": leave.start_date.isoformat(), "end_date": leave.end_date.isoformat()} if leave else None,
+        "editable": (own or manages) and d >= _today() and off != "leave", "own": own, "is_today": d == _today(),
         "started_at": started, "week_day": week_day,
         "split": describe(split, await _area_names(db, area_set_ids(split))) if split else None, "split_source": split_source,
         "items": rows, "unplanned_visits": unplanned_visits,
-        "stats": adherence(rows + unplanned_visits), "capacity": cap,
+        "stats": stats, "capacity": cap,
         "daily_target": target, "backup_target": backup_count(settings, target) if target else 0,
         "backup_count": sum(1 for r in rows if r["backup"] and r["reason"] != "replacement" and r["status"] not in ("postponed", "skipped")),
         "collect_total": round(sum(r["amount"] or 0 for r in rows if r["reason"] == "collection" and r["status"] != "postponed"), 2),
@@ -184,6 +196,11 @@ def area_set_ids(split: dict) -> set:
 
 async def _area_names(db: AsyncSession, ids) -> Dict[int, str]:
     return dict((await db.execute(select(Areas.id, Areas.name).where(Areas.id.in_(list(ids) or [-1])))).all())
+
+
+async def _not_on_leave(db: AsyncSession, rep: Representatives, d: date) -> None:
+    if await on_leave(db, rep.id, d):
+        raise HTTPException(status_code=409, detail="المندوب بإجازة بهذا اليوم — ما تنضاف له زيارات")
 
 
 def _editable_day(value: str) -> date:
@@ -250,6 +267,7 @@ async def start_day(plan_date: str, db: AsyncSession = Depends(get_db), current_
     d = _day(plan_date)
     if d != _today():
         raise HTTPException(status_code=409, detail="تبدأ يوم اليوم فقط")
+    await _not_on_leave(db, rep, d)
     row = (await db.execute(select(Cycle_days).where(Cycle_days.representative_id == rep.id, Cycle_days.plan_date == d.isoformat()))).scalars().first()
     if row is None:
         db.add(Cycle_days(representative_id=rep.id, plan_date=d.isoformat(), started_at=_now()))
@@ -272,6 +290,7 @@ async def autofill_day(plan_date: str, data: AutoFillRequest, db: AsyncSession =
     calls are missing (another area can complete the day)."""
     rep = await _plan_rep(db, current_user, data.rep_id)
     d = _editable_day(plan_date)
+    await _not_on_leave(db, rep, d)
     area_id = data.area_id or ((await _week_day(db, rep.id, d)) or {}).get("area_id")
     split, _src = await _split_of(db, rep, d)
     if split:
@@ -403,6 +422,7 @@ async def add_item(plan_date: str, data: AddItemRequest, db: AsyncSession = Depe
     """Add a call by hand. It is part of the plan (planned) whenever it is added."""
     rep = await _plan_rep(db, current_user, data.rep_id)
     d = _editable_day(plan_date)
+    await _not_on_leave(db, rep, d)
     kind = plan_kind(rep.role)
     want = "pharmacy" if kind == "sales" else "doctor"
     if data.kind != want:
@@ -566,6 +586,7 @@ async def replace_item(item_id: int, data: ReplaceRequest, db: AsyncSession = De
     call, so a visit there keeps the day's adherence. Sending it twice changes nothing."""
     rep, item = await _my_item(db, current_user, item_id)
     d = date.fromisoformat(item.plan_date)
+    await _not_on_leave(db, rep, d)
     if data.kind != item.kind:
         raise HTTPException(status_code=422, detail="البديل من نفس النوع")
     visits, paid = await fieldwork(db, rep.user_id, d, d)

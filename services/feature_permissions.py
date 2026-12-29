@@ -41,6 +41,10 @@ FEATURES: Dict[str, dict] = {
     # medical samples: the manager writes a rep's monthly request, the print desk hands it out
     "samples_request": {"roles": ("admin", "manager")},
     "samples_print": {"roles": ("admin", "printing")},
+    # leave: a rep asks, his manager (or the admin) decides; the admin keeps the company holidays
+    "leaves_request": {"roles": ("rep", "sales", "scientific", "manager")},
+    "leaves_approve": {"roles": ("admin", "manager")},
+    "holidays_manage": {"roles": ("admin",)},
 }
 
 

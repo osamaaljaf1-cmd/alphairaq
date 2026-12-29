@@ -536,6 +536,9 @@ async def start_call(data: StartRequest, db: AsyncSession = Depends(get_db), cur
     day = data.planned_date or rules.today()
     rules.require_not_future(day)
     rules.require_open_month(day, settings)
+    from services.leave_days import require_not_on_leave
+
+    await require_not_on_leave(db, str(current_user.id), day)
     if await db.get(Doctors, data.doctor_id) is None:
         raise HTTPException(status_code=404, detail="الطبيب غير موجود")
     await require_active(db, doctor_id=data.doctor_id, what="زيارة جديدة")
@@ -562,6 +565,9 @@ async def check_in(call_id: int, data: GpsFix, db: AsyncSession = Depends(get_db
     rules.require_editable(call)
     settings = await rules.get_settings(db)
     rules.require_open_month(call.planned_date, settings)
+    from services.leave_days import require_not_on_leave
+
+    await require_not_on_leave(db, str(current_user.id), call.planned_date)
     spot = (await spots(db, [], [call.doctor_id])).get(("doctor", call.doctor_id))
     call.check_in_lat, call.check_in_lng, call.check_in_accuracy_m = data.lat, data.lng, data.accuracy
     call.check_in_at = rules.client_time(data.at, call.planned_date)

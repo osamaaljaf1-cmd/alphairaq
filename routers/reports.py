@@ -500,11 +500,6 @@ class TaskIn(BaseModel):
     model_config = {"populate_by_name": True}
 
 
-def _next_working_day(d: date) -> date:
-    n = d + timedelta(days=1)
-    return n + timedelta(days=1) if n.weekday() == 4 else n  # Friday off
-
-
 @router.post("/alerts/{alert_id}/task")
 async def make_task(alert_id: int, data: TaskIn, db: AsyncSession = Depends(get_db), current_user: UserResponse = Depends(get_current_user)):
     """Put the alert into a rep's daily plan as a required call (reason "alert"); it closes by itself
@@ -528,7 +523,9 @@ async def make_task(alert_id: int, data: TaskIn, db: AsyncSession = Depends(get_
     rep = await db.get(Representatives, data.rep_id or a.rep_id or -1)
     if rep is None:
         raise HTTPException(status_code=400, detail="اختار المندوب")
-    day = data.day or _next_working_day(engine.today_baghdad())
+    from services.leave_days import next_working_day
+
+    day = data.day or await next_working_day(db, engine.today_baghdad())
     if day < engine.today_baghdad():
         raise HTTPException(status_code=400, detail="التاريخ فات")
     d = json.loads(a.data or "{}")

@@ -107,15 +107,19 @@ async def open_appointments(db: AsyncSession, pharmacy_ids: List[int]) -> List[d
     return list(nearest.values())
 
 
-async def own_appointments_on(db: AsyncSession, rep_user_id: str, day: date) -> List[dict]:
-    """The open collection appointments this rep set himself that fall on ``day``, at active pharmacies,
-    whatever their area: they go into his plan for that day (owner 2026-12-29). An appointment another
-    rep set at the same pharmacy is that rep's."""
+async def own_appointments_between(db: AsyncSession, rep_user_id: str, first: date, last: date) -> List[dict]:
+    """The open collection appointments this rep owns that fall in [first, last], at active pharmacies,
+    whatever their area: the ones he set himself, plus those a leave handed to him; minus those a leave
+    handed away. One entry per appointment (log_id + its stored date name it)."""
+    from models.leaves import AppointmentMoves
     from routers.collections import _resolve_appointments
 
-    pids = [p for (p,) in (await db.execute(select(Activity_logs.pharmacy_id).where(
+    pids = {p for (p,) in (await db.execute(select(Activity_logs.pharmacy_id).where(
         Activity_logs.type == "pharmacy_visit", Activity_logs.collection_date.isnot(None),
-        Activity_logs.user_id == rep_user_id, Activity_logs.pharmacy_id.isnot(None)).distinct())).all()]
+        Activity_logs.user_id == rep_user_id, Activity_logs.pharmacy_id.isnot(None)).distinct())).all()}
+    pids |= {p for (p,) in (await db.execute(select(Activity_logs.pharmacy_id).join(
+        AppointmentMoves, AppointmentMoves.log_id == Activity_logs.id).where(
+        AppointmentMoves.new_user_id == str(rep_user_id), Activity_logs.pharmacy_id.isnot(None)))).all()}
     if not pids:
         return []
     names = dict((await db.execute(select(Pharmacies.id, Pharmacies.name).where(
@@ -125,12 +129,22 @@ async def own_appointments_on(db: AsyncSession, rep_user_id: str, day: date) -> 
     logs = (await db.execute(select(Activity_logs).where(  # every visit of these pharmacies: the latest one decides
         Activity_logs.type == "pharmacy_visit", Activity_logs.collection_date.isnot(None),
         Activity_logs.pharmacy_id.in_(list(names))))).scalars().all()
-    out: Dict[int, dict] = {}
+    out: List[dict] = []
     for r in await _resolve_appointments(db, list(logs)):
         pid = r["log"].pharmacy_id
-        if r["date"] == day and str(r["log"].user_id) == str(rep_user_id) and pid not in out:
-            out[pid] = {"pharmacy_id": pid, "pharmacy_name": names[pid], "date": r["date"],
-                        "number": r["number"], "invoices": r["invoices"]}
+        if first <= r["date"] <= last and r["owner_user_id"] == str(rep_user_id) and pid in names:
+            out.append({"pharmacy_id": pid, "pharmacy_name": names[pid], "date": r["date"], "log_id": r["log"].id,
+                        "original_date": r["original_date"], "number": r["number"], "invoices": r["invoices"]})
+    return out
+
+
+async def own_appointments_on(db: AsyncSession, rep_user_id: str, day: date) -> List[dict]:
+    """The open collection appointments this rep owns on ``day`` (see own_appointments_between), one per
+    pharmacy: they go into his plan for that day (owner 2026-12-29). An appointment another rep set at
+    the same pharmacy is that rep's."""
+    out: Dict[int, dict] = {}
+    for a in await own_appointments_between(db, rep_user_id, day, day):
+        out.setdefault(a["pharmacy_id"], a)
     return list(out.values())
 
 

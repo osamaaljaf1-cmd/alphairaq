@@ -19,6 +19,8 @@ from services.customer_status import require_active
 # Set up logging
 logger = logging.getLogger(__name__)
 
+from services.leave_days import require_not_on_leave
+
 router = APIRouter(prefix="/api/v1/entities/activity_logs", tags=["activity_logs"])
 
 
@@ -240,6 +242,7 @@ async def log_doctor_visit(
     """Log a doctor visit as an activity log entry (requires can_add on the
     doctor_visits page — this endpoint previously had no permission check)"""
     await require_permission(db, current_user, "doctor_visits", "add")
+    await require_not_on_leave(db, str(current_user.id))
     logger.debug(f"Logging doctor visit: doctor_id={data.doctor_id}, user={current_user.id}")
     await require_active(db, doctor_id=data.doctor_id, what="زيارة جديدة")
     _require_location(data.lat, data.lng, data.accuracy)
@@ -288,6 +291,7 @@ async def log_pharmacy_visit(
     the pharmacy_visits page — this endpoint previously had no permission
     check)"""
     await require_permission(db, current_user, "pharmacy_visits", "add")
+    await require_not_on_leave(db, str(current_user.id))
     logger.debug(f"Logging pharmacy visit: pharmacy_id={data.pharmacy_id}, user={current_user.id}")
     # a closed pharmacy that still owes money is still followed up for its debt
     if (data.visit_type or "") != "debt_follow_up":

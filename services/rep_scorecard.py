@@ -434,7 +434,7 @@ async def advisor(db: AsyncSession, year: int, month: int, rep_ids: Optional[Ite
     cyc = await cycle_plan.get_settings(db)
     rsettings = await report_engine.settings(db)
     managers = await _managers_of(db)
-    days = working_days(first, min(last, today))
+    from services.leave_days import rep_working_days
     history: Dict[int, List[dict]] = {}
     for row in await closed_rows(db, None, [r.id for r in reps]):
         if row.month < month_key(year, month) and row.status not in ("insufficient", "excluded"):
@@ -451,6 +451,7 @@ async def advisor(db: AsyncSession, year: int, month: int, rep_ids: Optional[Ite
         rule = splits.get(r.id)  # a split day (morning / evening) is the sum of its shifts
         target_day = split_total(rule) if rule else await daily_target(db, r.id, cyc)
         visits = c["inputs"].get("integrity", {}).get("visits", 0)
+        days = await rep_working_days(db, r.id, first, min(last, today))  # minus holidays and his leave
         nr = await _no_result(db, r, start, end, int(rsettings["no_result_days"]))
         hist = history.get(r.id, [])[:3]
         hist_planned = [h["inputs"]["field"]["adherence_pct"] for h in hist

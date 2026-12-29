@@ -172,7 +172,9 @@ async def compute(db: AsyncSession, reps: List[Representatives], year: int, mont
         done_objs = sum(1 for o in objs if o[2] == "done")
         within = sum(1 for c in mc if c.distance_to_doctor_m is not None and c.distance_to_doctor_m <= radius)
         on_time = sum(1 for c in mc if not c.is_late)
-        days = working_days(first, upto)
+        from services.leave_days import rep_working_days
+
+        days = await rep_working_days(db, r.id, first, upto)  # minus holidays and his leave
 
         row = {
             "rep_id": r.id, "rep_name": r.name, "targets": len(targets), "calls": len(mc), "working_days": days,

@@ -33,6 +33,7 @@ from models.app_users import App_users
 from models.collection_appointment_dismissals import CollectionAppointmentDismissals
 from models.collection_appointments import CollectionAppointments
 from models.debts import Debts
+from models.leaves import AppointmentMoves
 from models.payment_details import PaymentDetails
 from models.payments import Payments
 from models.pharmacies import Pharmacies
@@ -215,6 +216,12 @@ async def _resolve_appointments(db: AsyncSession, logs: List[Activity_logs]) -> 
         ).all()
     )
 
+    # appointments a leave moved (another day and / or another rep); the latest move wins
+    moves: Dict[tuple, AppointmentMoves] = {}
+    for mv in (await db.execute(select(AppointmentMoves).where(AppointmentMoves.log_id.in_(latest_ids))
+                                .order_by(AppointmentMoves.id))).scalars():
+        moves[(mv.log_id, mv.original_date)] = mv
+
     resolved: List[dict] = []
     for group in groups.values():
         group.sort(key=lambda l: (l.timestamp is not None, _as_utc(l.timestamp), l.id))
@@ -256,10 +263,14 @@ async def _resolve_appointments(db: AsyncSession, logs: List[Activity_logs]) -> 
         if len(chain) > 1 and chain[-2].collection_date and latest.timestamp is not None:
             gap = (_local_day(latest.timestamp) - chain[-2].collection_date).days
         for n, (d, inv) in enumerate(open_appts):
+            mv = moves.get((latest.id, d))
             resolved.append(
                 {
                     "log": latest,
-                    "date": d,
+                    "date": mv.new_date if mv else d,
+                    "original_date": d,
+                    "owner_user_id": str((mv.new_user_id if mv and mv.new_user_id else None) or latest.user_id),
+                    "moved": bool(mv),
                     "invoices": inv,
                     "key": f"{latest.id}-{d.isoformat()}",
                     "keys": keys,
@@ -356,7 +367,20 @@ async def _scoped_appointment_logs(db: AsyncSession, current_user: UserResponse)
             query = query.where(false())
         else:
             query = query.where(name_sql(Activity_logs.pharmacy_name).in_(scoped_names))
-    return (await db.execute(query)).scalars().all()
+    logs = list((await db.execute(query)).scalars().all())
+    if scoped_names is not None:  # appointments a leave handed to this rep, outside his areas
+        handed = (await db.execute(select(AppointmentMoves.log_id).where(AppointmentMoves.new_user_id == str(current_user.id)))).scalars().all()
+        have = {l.id for l in logs}
+        extra = [i for i in set(handed) if i not in have]
+        if extra:  # the whole customer (every appointment visit of it): its latest visit decides, as elsewhere
+            moved_names = {normalize_name(n) for n in (await db.execute(
+                select(Activity_logs.pharmacy_name).where(Activity_logs.id.in_(extra)))).scalars().all() if n}
+            if moved_names:
+                more = (await db.execute(select(Activity_logs).where(
+                    and_(Activity_logs.visit_type == "debt_follow_up", Activity_logs.collection_date.isnot(None)),
+                    name_sql(Activity_logs.pharmacy_name).in_(moved_names)))).scalars().all()
+                logs += [l for l in more if l.id not in have]
+    return logs
 
 
 async def _open_appointments(db: AsyncSession, current_user: UserResponse, last_day: date, user_id: Optional[str] = None):
@@ -365,18 +389,18 @@ async def _open_appointments(db: AsyncSession, current_user: UserResponse, last_
     resolved = await _resolve_appointments(db, logs)
     resolved = [r for r in resolved if r["date"] <= last_day]
     if user_id:
-        resolved = [r for r in resolved if r["log"].user_id == user_id]
+        resolved = [r for r in resolved if r["owner_user_id"] == str(user_id)]
     resolved.sort(key=lambda r: (r["date"], r["log"].id))
     today = datetime.now(_LOCAL_TZ).date()  # an Iraq day (the server runs on UTC)
     visited_at = await _visits_on_due_dates(db, resolved, today)
-    reps = await _rep_names(db, {l.user_id for r in resolved for l in r.get("chain", [r["log"]])})
+    reps = await _rep_names(db, {l.user_id for r in resolved for l in r.get("chain", [r["log"]])} | {r["owner_user_id"] for r in resolved})
     for r in resolved:
         log = r["log"]
         due_has_come = r["date"] <= today
         r["visit_at"] = visited_at.get(r["key"])
         r["visited"] = (r["visit_at"] is not None) if due_has_come else None
         r["missed"] = bool(r["date"] < today and r["visit_at"] is None)
-        r["rep_name"] = reps.get(log.user_id)
+        r["rep_name"] = reps.get(r["owner_user_id"])
         chain = r.get("chain") or [log]
         r["history"] = [
             AppointmentStep(
@@ -421,7 +445,7 @@ async def get_upcoming_collections(
         items.append(
             CollectionItem(
                 id=log.id,
-                user_id=log.user_id,
+                user_id=r["owner_user_id"],
                 rep_name=r["rep_name"],
                 pharmacy_id=log.pharmacy_id,
                 pharmacy_name=log.pharmacy_name,

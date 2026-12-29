@@ -212,6 +212,7 @@ class DatabaseManager:
                 import models.doctor_calls  # noqa: F401  (its tables in create_all)
                 import models.detailing  # noqa: F401  (the detailing library)
                 import models.samples  # noqa: F401  (sample stock, requests, signatures)
+                import models.leaves  # noqa: F401  (rep leave, company holidays, appointment moves)
 
                 async with self.engine.begin() as conn:
                     await conn.run_sync(Base.metadata.create_all)
