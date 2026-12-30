@@ -204,7 +204,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
-    expose_headers=["X-Visit-Check", "X-Rename-Result"],  # a saved visit's check; what a customer rename moved
+    expose_headers=["X-Visit-Check", "X-Rename-Result", "Content-Disposition"],  # a saved visit's check; what a customer rename moved; a PDF's file name
 )
 # MODULE_MIDDLEWARE_END
 
