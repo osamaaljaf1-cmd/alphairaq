@@ -323,7 +323,7 @@ async def sec_plan(db: AsyncSession, p: Period) -> dict:
     unplanned = 0
     out_of_plan_days = []
     for d in span(p.first, p.upto) if p.first <= p.upto else []:
-        if p.kinds[d] == "leave":
+        if p.kinds[d] != "work":  # Friday, holiday, leave: out of adherence (as month_adherence)
             continue
         rows, extra = _day_plan_rows(p, d)
         unplanned += len(extra)
@@ -546,7 +546,7 @@ async def sec_followup(db: AsyncSession, p: Period) -> dict:
     missed = []
     for i in p.items:
         d = date.fromisoformat(i.plan_date)
-        if d > p.upto or d >= p.today or p.kinds.get(d) == "leave" or i.backup or i.status in ("postponed", "skipped"):
+        if d > p.upto or d >= p.today or p.kinds.get(d) != "work" or i.backup or i.status in ("postponed", "skipped"):
             continue
         from services.cycle_day import item_state
 
@@ -733,7 +733,7 @@ async def sec_days(db: AsyncSession, p: Period) -> List[dict]:
             reasons.append("اشتغل بمنطقة غير منطقة الخطة")
         row.update({
             "counted": kind == "work", "planned": st["planned"], "planned_done": st["planned_done"],
-            "kept": min(st["planned"], st["planned_done"] + st["backup_done"]), "adherence_pct": st["adherence_pct"] if kind != "leave" else None,
+            "kept": min(st["planned"], st["planned_done"] + st["backup_done"]), "adherence_pct": st["adherence_pct"] if kind == "work" else None,  # Friday/holiday/leave: not counted
             "unplanned": st["unplanned"], "started_at": started.strftime("%H:%M") if started else None,
             "first_visit": first_last[0].strftime("%H:%M") if first_last else None,
             "last_visit": first_last[1].strftime("%H:%M") if first_last else None,

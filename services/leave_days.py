@@ -48,6 +48,13 @@ def working_days_between(first: date, last: date, off: Set[date]) -> List[date]:
     return [d for d in days if is_working(d, off)]
 
 
+def non_working_between(first: date, last: date, off: Set[date]) -> Set[date]:
+    """The days of [first, last] that are a Friday or in ``off`` (holiday / leave)."""
+    if last < first:
+        return set()
+    return {d for d in _span(first, last) if not is_working(d, off)}
+
+
 def next_working_days(after: date, n: int, off: Set[date]) -> List[date]:
     out: List[date] = []
     d = after
@@ -86,6 +93,14 @@ async def off_days(db: AsyncSession, rep_id: Optional[int], first: date, last: d
     if rep_id is not None:
         out.update({d: "leave" for d in await leave_days_of(db, rep_id, first, last)})
     return out
+
+
+async def plan_off_days(db: AsyncSession, rep_id: int, first: date, last: date) -> Set[date]:
+    """Days left out of plan adherence (every screen): Fridays, company holidays and the rep's approved
+    leave, even when the daily plan has calls on them. Today stays in as it is."""
+    if last < first:
+        return set()
+    return non_working_between(first, last, set(await off_days(db, rep_id, first, last)))
 
 
 async def rep_working_days(db: AsyncSession, rep_id: int, first: date, last: date) -> int:

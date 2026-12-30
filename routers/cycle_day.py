@@ -174,6 +174,8 @@ async def _day_out(db: AsyncSession, user: UserResponse, rep: Representatives, d
     if off:
         target = 0 if kind == "sales" else None
     stats = adherence([] if off == "leave" else rows + unplanned_visits)
+    if off or d.weekday() == 4:  # a Friday or holiday is out of adherence (as month_adherence), even with calls planned
+        stats["adherence_pct"] = None
     return {
         "date": d.isoformat(), "rep_id": rep.id, "rep_name": rep.name, "plan_kind": kind,
         "off": off, "holiday_name": holiday_name,

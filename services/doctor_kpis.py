@@ -156,7 +156,10 @@ async def compute(db: AsyncSession, reps: List[Representatives], year: int, mont
         visited = sum(1 for d in targets if month_count.get(d))
         reached = sum(1 for d in targets if d in ever)
 
-        plan = [i for i in items if i.representative_id == r.id and not i.backup]
+        from services.leave_days import plan_off_days
+
+        off = {d.isoformat() for d in await plan_off_days(db, r.id, first, upto)}  # Fridays, holidays, his leave
+        plan = [i for i in items if i.representative_id == r.id and not i.backup and i.plan_date not in off]
         kept_items = set()
         by_day = {(c.doctor_id, c.planned_date.isoformat()) for c in mc}
         item_ids = {c.cycle_day_item_id for c in mc if c.cycle_day_item_id}

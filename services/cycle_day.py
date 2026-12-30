@@ -218,15 +218,15 @@ def adherence(items: List[dict]) -> dict:
 
 
 async def month_adherence(db: AsyncSession, rep_id: int, rep_user_id: str, first: date, last: date) -> dict:
-    """Planned calls kept over [first, last] (each day's own plan). The rep's approved leave days are left
-    out (their calls were postponed or handed over)."""
-    from services.leave_days import leave_days_of
+    """Planned calls kept over [first, last] (each day's own plan). Fridays, company holidays and the rep's
+    approved leave are left out, even with calls planned on them (services/leave_days.plan_off_days)."""
+    from services.leave_days import plan_off_days
 
     items = (await db.execute(select(Cycle_day_items).where(
         Cycle_day_items.representative_id == rep_id, Cycle_day_items.plan_date >= first.isoformat(),
         Cycle_day_items.plan_date <= last.isoformat()))).scalars().all()
-    leave = {d.isoformat() for d in await leave_days_of(db, rep_id, first, last)}
-    items = [i for i in items if i.plan_date not in leave]
+    off = {d.isoformat() for d in await plan_off_days(db, rep_id, first, last)}
+    items = [i for i in items if i.plan_date not in off]
     if not items:
         return adherence([])
     visits, paid = await fieldwork(db, rep_user_id, first, last)
