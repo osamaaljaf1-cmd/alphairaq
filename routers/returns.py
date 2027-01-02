@@ -498,6 +498,77 @@ async def set_return_status(
     return {"id": id, "status": data.status}
 
 
+
+# ---------- The admin corrects a return, even approved (services/return_edit.py) ----------
+class ReturnEditItem(BaseModel):
+    id: Optional[int] = None
+    product_id: int
+    quantity: int = 0
+    bonus_quantity: Optional[int] = None
+    unit_price: Optional[float] = None
+
+
+class ReturnEditApplication(BaseModel):
+    debt_id: int
+    amount: float
+
+
+class ReturnEditIn(BaseModel):
+    reason: str
+    items: List[ReturnEditItem]
+    applications: List[ReturnEditApplication] = []
+    invoice_number: Optional[str] = None
+
+
+async def _require_admin(db: AsyncSession, current_user: UserResponse) -> None:
+    from services.permission_check import resolve_user_role
+
+    if (await resolve_user_role(db, current_user)) != "admin":
+        raise HTTPException(status_code=403, detail="تعديل المرتجع للمسؤول فقط")
+
+
+@router.get("/{id}/edit-options")
+async def return_edit_options(
+    id: int,
+    current_user: UserResponse = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """The items and the customer\x27s invoices (what this return takes from each, and the most it can take)."""
+    from services.return_edit import ReturnEditError, edit_options
+
+    await _require_admin(db, current_user)
+    try:
+        return await edit_options(db, id)
+    except ReturnEditError as e:
+        raise HTTPException(status_code=e.status, detail=e.message)
+
+
+@router.post("/{id}/edit")
+async def edit_return(
+    id: int,
+    data: ReturnEditIn,
+    current_user: UserResponse = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Admin only: change the items, the invoice number and the deductions of a return (the status is kept)."""
+    from core.data_guard import current_actor
+    from services.return_edit import ReturnEditError, edit_return as do_edit
+
+    await _require_admin(db, current_user)
+    uid, name = current_actor()
+    try:
+        ledger = await do_edit(db, id, data.model_dump(), uid if uid != "system" else str(current_user.id), name)
+        await db.commit()
+    except ReturnEditError as e:
+        await db.rollback()
+        raise HTTPException(status_code=e.status, detail=e.message)
+    except Exception as e:
+        await db.rollback()
+        logger.error(f"Error editing return {id}: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail="Internal server error")
+    return {"id": id, "ledger": ledger}
+
+
 # ---------- Apply return to customer debts ----------
 class ApplyToDebtItem(BaseModel):
     debt_id: int
